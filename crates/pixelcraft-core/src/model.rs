@@ -3464,6 +3464,7 @@ impl Document {
             interpolation,
         );
         self.palette.extend_from_slice(&colors[1..steps - 1]);
+        self.normalize_palette_layout();
         for p in &mut self.frame_palettes {
             if !p.is_empty() {
                 let ramp =
@@ -5395,6 +5396,7 @@ impl Document {
         if mode == TilePixelEdit::Shared && id != 0 {
             update(&mut self.tilesets[tileset].tiles[id - 1])?;
             self.palette.extend(added_colors);
+            self.normalize_palette_layout();
             return Ok(());
         }
         let mut artwork: TileRaster = if id == 0 {
@@ -5443,6 +5445,7 @@ impl Document {
         self.layers[layer].cel_meta[frame].artwork_link = None;
         self.layers[layer].prune_cel_links();
         self.palette.extend(added_colors);
+        self.normalize_palette_layout();
         Ok(())
     }
 

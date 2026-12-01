@@ -91,6 +91,19 @@ impl Document {
         adjustment: PaletteAdjustment,
         recolor_rgba: bool,
     ) -> Result<(), String> {
+        self.adjust_palette_entries_until(slots, adjustment, recolor_rgba, || false)
+    }
+
+    pub fn adjust_palette_entries_until(
+        &mut self,
+        slots: &[usize],
+        adjustment: PaletteAdjustment,
+        recolor_rgba: bool,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<(), String> {
+        if cancelled() {
+            return Err("Palette edit cancelled".into());
+        }
         adjustment.validate()?;
         if slots.is_empty() || slots.len() > 256 || slots.iter().any(|&i| i >= self.palette.len()) {
             return Err("Select 1–256 valid palette entries".into());
@@ -113,8 +126,14 @@ impl Document {
                 .collect::<Vec<_>>()
         };
         let colors = transform(&self.palette);
-        let frames = self.frame_palettes.iter().map(|p| transform(p)).collect();
-        self.replace_palette_colors(colors, frames, recolor_rgba)
+        let mut frames = Vec::with_capacity(self.frame_palettes.len());
+        for p in &self.frame_palettes {
+            if cancelled() {
+                return Err("Palette edit cancelled".into());
+            }
+            frames.push(transform(p));
+        }
+        self.replace_palette_colors(colors, frames, recolor_rgba, &cancelled)
     }
 
     pub fn swap_palette_entries(
@@ -123,6 +142,18 @@ impl Document {
         second: usize,
         preserve_artwork: bool,
     ) -> Result<(), String> {
+        self.swap_palette_entries_until(first, second, preserve_artwork, || false)
+    }
+    pub fn swap_palette_entries_until(
+        &mut self,
+        first: usize,
+        second: usize,
+        preserve_artwork: bool,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<(), String> {
+        if cancelled() {
+            return Err("Palette edit cancelled".into());
+        }
         if first >= self.palette.len() || second >= self.palette.len() {
             return Err("Invalid palette position".into());
         }
@@ -139,7 +170,7 @@ impl Document {
         if preserve_artwork {
             let mut order = (0..self.palette.len()).collect::<Vec<_>>();
             order.swap(first, second);
-            self.permute_palette(&order)?;
+            self.permute_palette_until(&order, &cancelled)?;
             return Ok(());
         }
         if self.color_mode == ColorMode::Indexed
@@ -153,11 +184,14 @@ impl Document {
         colors.swap(first, second);
         let mut frames = self.frame_palettes.clone();
         for p in &mut frames {
+            if cancelled() {
+                return Err("Palette edit cancelled".into());
+            }
             if !p.is_empty() {
                 p.swap(first, second);
             }
         }
-        self.replace_palette_colors(colors, frames, true)
+        self.replace_palette_colors(colors, frames, true, &cancelled)
     }
 
     fn replace_palette_colors(
@@ -165,6 +199,7 @@ impl Document {
         colors: Vec<Pixel>,
         frames: Vec<Vec<Pixel>>,
         recolor_rgba: bool,
+        cancelled: &dyn Fn() -> bool,
     ) -> Result<(), String> {
         let indexed = self.color_mode == ColorMode::Indexed;
         let recolor = indexed || (recolor_rgba && self.color_mode == ColorMode::Rgba);
@@ -174,20 +209,48 @@ impl Document {
         next.frame_palettes = frames;
         if recolor {
             // Build maps before any mutation; duplicate RGBA values cannot imply two targets.
-            let maps=(0..old.durations.len()).map(|f| {
-                let mut map=HashMap::new();
-                for (&a,&b) in old.palette_for(f).iter().zip(next.palette_for(f)) {
-                    if let Some(previous)=map.insert(a,b) && previous!=b && !indexed {
-                        return Err("Duplicate palette colors have conflicting replacements; use indexed mode or select all duplicates".to_string());
-                    }
+            // Intern palette variants instead of allocating a 256-entry map per frame.
+            let mut variants = HashMap::new();
+            let mut maps = Vec::<HashMap<Pixel, Pixel>>::new();
+            let mut frame_maps = Vec::with_capacity(old.durations.len());
+            for f in 0..old.durations.len() {
+                if cancelled() {
+                    return Err("Palette edit cancelled".into());
                 }
-                Ok(map)
-            }).collect::<Result<Vec<_>,String>>()?;
+                let key = (old.palette_for(f).to_vec(), next.palette_for(f).to_vec());
+                let id = if let Some(&id) = variants.get(&key) {
+                    id
+                } else {
+                    let mut map = HashMap::new();
+                    for (&a, &b) in key.0.iter().zip(&key.1) {
+                        if let Some(previous) = map.insert(a, b)
+                            && previous != b
+                            && !indexed
+                        {
+                            return Err("Duplicate palette colors have conflicting replacements; use indexed mode or select all duplicates".into());
+                        }
+                    }
+                    let id = maps.len();
+                    maps.push(map);
+                    variants.insert(key, id);
+                    id
+                };
+                frame_maps.push(id);
+            }
+            let base_map = old
+                .palette
+                .iter()
+                .copied()
+                .zip(next.palette.iter().copied())
+                .collect::<HashMap<_, _>>();
             let mut shared = HashMap::new();
             for (li, layer) in next.layers.iter_mut().enumerate() {
                 for (f, (pixels, meta)) in
                     layer.cels.iter_mut().zip(&mut layer.cel_meta).enumerate()
                 {
+                    if cancelled() {
+                        return Err("Palette edit cancelled".into());
+                    }
                     let palette = old.palette_for(f);
                     let updated = next
                         .frame_palettes
@@ -196,10 +259,11 @@ impl Document {
                         .unwrap_or(&next.palette);
                     let source = &old.layers[li].cels[f];
                     let mut effective = palette.to_vec();
-                    if indexed && !layer.background {
-                        if let Some(c) = effective.get_mut(old.transparent_index) {
-                            c[3] = 0;
-                        }
+                    if indexed
+                        && !layer.background
+                        && let Some(c) = effective.get_mut(old.transparent_index)
+                    {
+                        c[3] = 0;
                     }
                     let resolve = |i: usize, p: Pixel| {
                         if indexed {
@@ -208,15 +272,18 @@ impl Document {
                                 .as_ref()
                                 .and_then(|v| v.get(i))
                                 .map(|&s| s as usize)
-                                .filter(|&s| effective.get(s) == Some(&p))
-                                .unwrap_or_else(|| super::nearest(p, &effective));
+                                .filter(|&s| updated.get(s).is_some())
+                                .or_else(|| effective.iter().position(|&c| c == p));
+                            let Some(slot) = slot else {
+                                return p;
+                            };
                             let mut c = updated.get(slot).copied().unwrap_or(p);
                             if slot == old.transparent_index && !layer.background {
                                 c[3] = 0;
                             }
                             c
                         } else {
-                            maps[f].get(&p).copied().unwrap_or(p)
+                            maps[frame_maps[f]].get(&p).copied().unwrap_or(p)
                         }
                     };
                     let key = (
@@ -231,22 +298,40 @@ impl Document {
                     } else {
                         let mut raster = source.clone();
                         // Sparse clear pixels stay clear unless authored indices identify an opaque slot.
-                        if source.is_dense() || layer.background {
+                        if source.is_dense()
+                            || layer.background
+                            || (!indexed
+                                && maps[frame_maps[f]]
+                                    .get(&super::CLEAR)
+                                    .is_some_and(|&c| c != super::CLEAR))
+                        {
                             for (i, p) in source.iter().copied().enumerate() {
+                                if i.is_multiple_of(4096) && cancelled() {
+                                    return Err("Palette edit cancelled".into());
+                                }
                                 let c = resolve(i, p);
                                 if c != p {
                                     raster.set(i, c);
                                 }
                             }
                         } else {
-                            source.visit_nonclear(|i, p| {
-                                let c = resolve(i, p);
-                                if c != p {
-                                    raster.set(i, c);
-                                }
-                            });
+                            source
+                                .try_visit_nonclear(|i, p| {
+                                    if cancelled() {
+                                        return None;
+                                    }
+                                    let c = resolve(i, p);
+                                    if c != p {
+                                        raster.set(i, c);
+                                    }
+                                    Some(())
+                                })
+                                .ok_or("Palette edit cancelled")?;
                             if indexed && let Some(indices) = &meta.indices {
                                 for (i, &slot) in indices.iter().enumerate() {
+                                    if i.is_multiple_of(4096) && cancelled() {
+                                        return Err("Palette edit cancelled".into());
+                                    }
                                     if source[i] == super::CLEAR
                                         && slot as usize != old.transparent_index
                                     {
@@ -276,18 +361,40 @@ impl Document {
                                     c
                                 })
                                 .unwrap_or_else(|| {
-                                    maps[f].get(&p.color).copied().unwrap_or(p.color)
+                                    maps[frame_maps[f]]
+                                        .get(&p.color)
+                                        .copied()
+                                        .unwrap_or(p.color)
                                 })
                         } else {
-                            maps[f].get(&p.color).copied().unwrap_or(p.color)
+                            maps[frame_maps[f]]
+                                .get(&p.color)
+                                .copied()
+                                .unwrap_or(p.color)
                         };
                     }
                 }
             }
+            let mut shared_tiles = HashMap::new();
             for (si, set) in next.tilesets.iter_mut().enumerate() {
                 for (ti, tile) in set.tiles.iter_mut().enumerate() {
+                    if cancelled() {
+                        return Err("Palette edit cancelled".into());
+                    }
                     let source = &old.tilesets[si].tiles[ti];
+                    let key = (
+                        source.backing_id(),
+                        source.indices.as_ref().map(Arc::as_ptr),
+                        source.len(),
+                    );
+                    if let Some(pixels) = shared_tiles.get(&key) {
+                        tile.pixels = Pixels::clone(pixels);
+                        continue;
+                    }
                     for (i, p) in source.iter().copied().enumerate() {
+                        if i.is_multiple_of(4096) && cancelled() {
+                            return Err("Palette edit cancelled".into());
+                        }
                         let c = if indexed {
                             source
                                 .matching_slot(i, &old.palette, old.transparent_index)
@@ -300,18 +407,21 @@ impl Document {
                                     }
                                     c
                                 })
-                                .unwrap_or_else(|| maps[0].get(&p).copied().unwrap_or(p))
+                                .unwrap_or_else(|| base_map.get(&p).copied().unwrap_or(p))
                         } else {
-                            maps[0].get(&p).copied().unwrap_or(p)
+                            base_map.get(&p).copied().unwrap_or(p)
                         };
                         if c != p {
                             tile.pixels.set(i, c);
                         }
                     }
+                    if key.0.is_some() {
+                        shared_tiles.insert(key, tile.pixels.clone());
+                    }
                 }
             }
         }
-        next.validate()?;
+        next.validate_until(cancelled)?;
         *self = next;
         Ok(())
     }

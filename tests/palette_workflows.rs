@@ -155,3 +155,87 @@ fn palette_rgba_conflicting_duplicate_mapping_is_atomic() {
     );
     assert_eq!(d, before);
 }
+
+#[test]
+fn palette_batch_preserves_shared_tiles_and_authored_outside_slots() {
+    use std::sync::Arc;
+    let color = [100, 0, 0, 255];
+    let mut d = Document::new(1, 1);
+    d.import_palette(vec![CLEAR, color, color]).unwrap();
+    d.set_color_mode(ColorMode::Indexed);
+    let mut tile: TileRaster = vec![color, color].into();
+    tile.indices = Some(Arc::new(vec![1, 2]));
+    d.tilesets.push(Tileset {
+        editor_id: Default::default(),
+        name: "Tiles".into(),
+        width: 2,
+        height: 1,
+        tiles: vec![tile.clone(), tile],
+    });
+    d.layers[0].cel_meta[0].outside.push(OutsidePixel {
+        x: -1,
+        y: 0,
+        color,
+        palette_slot: Some(2),
+    });
+    d.adjust_palette_entries(&[2], PaletteAdjustment::Rgb { delta: [10, 0, 0] }, false)
+        .unwrap();
+    assert_eq!(d.tilesets[0].tiles[0][0], color);
+    assert_eq!(d.tilesets[0].tiles[0][1], [110, 0, 0, 255]);
+    assert!(
+        d.tilesets[0].tiles[0]
+            .pixels
+            .shares_storage(&d.tilesets[0].tiles[1].pixels)
+    );
+    assert_eq!(d.layers[0].cel_meta[0].outside[0].color, [110, 0, 0, 255]);
+}
+
+#[test]
+fn palette_rgba_clear_replacement_is_consistent_for_sparse_and_dense() {
+    let mut d = Document::new(2, 1);
+    d.import_palette(vec![CLEAR, [255, 0, 0, 255]]).unwrap();
+    d.swap_palette_entries(0, 1, false).unwrap();
+    assert_eq!(d.layers[0].cels[0].to_vec(), vec![[255, 0, 0, 255]; 2]);
+}
+
+#[test]
+fn palette_batch_uses_authored_frame_indices_even_when_cached_rgba_is_from_base() {
+    use std::sync::Arc;
+    let red = [200, 0, 0, 255];
+    let blue = [0, 0, 200, 255];
+    let mut d = Document::new(1, 1);
+    d.import_palette(vec![CLEAR, red, blue]).unwrap();
+    d.set_color_mode(ColorMode::Indexed);
+    d.set_pixel(0, 0, 0, red);
+    d.add_frame(0, true);
+    d.frame_palettes = vec![d.palette.clone(), vec![CLEAR, blue, red]];
+    d.layers[0].cel_meta[1].indices = Some(Arc::new(vec![1]));
+    d.adjust_palette_entries(&[1], PaletteAdjustment::Rgb { delta: [10, 0, 0] }, false)
+        .unwrap();
+    assert_eq!(d.layers[0].cels[1][0], [10, 0, 200, 255]);
+    assert_eq!(d.layers[0].cel_meta[1].indices.as_ref().unwrap()[0], 1);
+}
+
+#[test]
+fn palette_adjustment_cancellation_is_atomic() {
+    let mut d = Document::new(100, 100);
+    let before = d.clone();
+    assert!(
+        d.adjust_palette_entries_until(
+            &[1],
+            PaletteAdjustment::Rgb { delta: [10, 0, 0] },
+            true,
+            || true
+        )
+        .is_err()
+    );
+    assert_eq!(d, before);
+}
+
+#[test]
+fn palette_swap_can_cancel_without_changing_artwork() {
+    let mut d = Document::new(2, 1);
+    let before = d.clone();
+    assert!(d.swap_palette_entries_until(0, 1, true, || true).is_err());
+    assert_eq!(d, before);
+}

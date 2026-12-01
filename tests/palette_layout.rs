@@ -58,3 +58,15 @@ fn palette_board_rejects_untrusted_metadata_and_reads_old_documents() {
             .is_err()
     );
 }
+
+#[test]
+fn palette_permutation_keeps_default_board_identity_and_short_layout_ramps_are_safe() {
+    let mut d = Document::new(1, 1);
+    let before = d.palette_cell(1);
+    d.reorder_palette(1, 2).unwrap();
+    assert_eq!(d.palette_cell(2), before);
+    d.palette_layout = vec![Some([-1, 0])];
+    d.replace_palette_span(2, 4, 3).unwrap();
+    assert_eq!(d.palette_cell(0), [-1, 0]);
+    d.validate().unwrap();
+}

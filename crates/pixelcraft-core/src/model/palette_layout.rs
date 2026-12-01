@@ -105,7 +105,7 @@ impl Document {
         self.palette_layout = cells;
         Ok(())
     }
-    pub(super) fn normalize_palette_layout(&mut self) {
+    pub fn normalize_palette_layout(&mut self) {
         if self.palette_layout.is_empty() {
             return;
         }

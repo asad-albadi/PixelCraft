@@ -176,6 +176,7 @@ impl Document {
             .collect();
 
         let mut next = self.clone();
+        next.normalize_palette_layout();
         next.palette.clone_from(&ramps[0].colors);
         for (palette, &variant) in next.frame_palettes.iter_mut().zip(&frame_variant) {
             if !palette.is_empty() {
