@@ -1,0 +1,40 @@
+# Palette editing and spatial organization
+
+Open **Palette editor…** from the desktop Inspector or Android Colors panel. On a phone, open **Colors and layers** first.
+
+Select swatches to edit together. **RGB** changes channels by relative byte offsets; **HSL** changes hue in degrees and saturation/lightness by percentage points. Each frame's palette is adjusted from its own original values, preserving palette animation. Alpha is retained. Preview changes before **Apply**; **Cancel**, closing the dialog or dismissing it leaves the document unchanged. Apply is one Undo step.
+
+Indexed sprites recolor artwork by authored palette index, including duplicate-colored entries. RGB sprites change palette entries by default; enable **Also recolor matching artwork pixels** to replace exact RGBA matches. Conflicting replacements for duplicate RGBA colors are rejected. Grayscale sprites support palette editing and artwork-preserving rearrangement; convert to RGB or indexed mode for artwork recoloring.
+
+With two selected swatches:
+
+- **Swap positions · keep artwork** reorganizes palette slots and remaps indexed pixels so the sprite looks the same.
+- **Swap colors · recolor artwork** changes the colors associated with those slots. The reserved indexed transparent slot cannot participate in this operation.
+
+## Spatial board
+
+The optional hexagonal board gives each swatch six neighbors. It is a separate view of the existing palette, so moving a swatch never changes its indexed slot or artwork. It does not replace the compact Colors panel.
+
+On desktop, drag a swatch to an empty cell or focus it and use arrow keys. The Q/R controls provide precise axial coordinates. On Android, long-press and drag a swatch; use the arrow controls for precise moves. Drag empty space to pan and pinch to zoom.
+
+**Arrange around selected color…** proposes a deterministic arrangement by OKLab distance from an anchor. Confirm before replacing manual positions. The anchor stays in place. This is a similarity heuristic, not a guarantee of artistic harmony; manual placement remains available.
+
+Positions follow swatches through palette reordering. Unaffected positions survive ramps and palette growth. Full palette replacement resets the board. Board positions are saved in native `.pixel` projects and shared between desktop and Android. Other formats, including `.aseprite`, preserve their supported artwork/palette data but do not store this PixelCraft-specific layout.
+
+Batch editing targets the shared/base palette entries. Frame-only extra entries remain intact; Android displays the available frame colors within the shared slot range and keeps hidden shared-slot board positions when editing a shorter frame palette.
+
+## CLI and MCP
+
+Use the existing `commands` or `live-commands` transaction with the current revision. All palette commands run through the shared engine. Examples of command objects:
+
+```json
+{"op":"palette-adjust","slots":[1,3,4],"space":"rgb","delta":[10,-5,0],"recolor":false}
+{"op":"palette-adjust","slots":[1,3,4],"space":"hsl","delta":[20,0.1,-0.05]}
+{"op":"palette-swap","first":1,"second":3,"preserve_artwork":true}
+{"op":"palette-layout","cells":[[-1,0],[1,0],[2,0]]}
+{"op":"palette-arrange","anchor":3}
+```
+
+RGB offsets use signed channel values; HSL saturation/lightness offsets use −1…1. Layout cells are optional axial coordinate pairs indexed by palette slot. Cells must be unique, with coordinates from −256 to 256 and no more than 256 entries. Omitted positions use the default board layout. Use a complete cell list when replacing a customized layout.
+
+Mobile transactions retain the existing packet, command-count and raster allocation limits. Desktop previews are cancellable and scaled to the GPU limit or 1024 pixels on their longest side. Apply always commits full-resolution artwork; preview scaling does not change the project or export resolution.

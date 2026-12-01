@@ -603,6 +603,84 @@ class EditorController extends ChangeNotifier {
     _notify();
   }
 
+  Future<Map<String, dynamic>?> previewPalette(
+    List<Map<String, dynamic>> commands, {
+    required int revision,
+    required bool Function() accept,
+  }) async {
+    if (!ready || drawing || playing || state['revision'] != revision) {
+      return null;
+    }
+    final result = await _enqueue(
+      () => native.send(
+        'request',
+        op: 32,
+        input: Uint8List.fromList(
+          utf8.encode(jsonEncode({'revision': revision, 'commands': commands})),
+        ),
+      ),
+      accept: () => accept() && state['revision'] == revision,
+      quiet: true,
+    );
+    return result?['palettePreview'] as Map<String, dynamic>?;
+  }
+
+  Future<bool> applyPalette(
+    List<Map<String, dynamic>> commands,
+    int revision,
+  ) async {
+    if (busy || drawing || !ready || state['revision'] != revision) {
+      return false;
+    }
+    final beforeColor = color;
+    final beforePalette = state['palette'] as List? ?? [];
+    int? tracked;
+    for (var i = 0; i < beforePalette.length; i++) {
+      final p = List<int>.from(beforePalette[i] as List);
+      if (((p[3] << 24) | (p[0] << 16) | (p[1] << 8) | p[2]) == beforeColor) {
+        tracked = i;
+        break;
+      }
+    }
+    for (final command in commands) {
+      if (command['op'] == 'palette-swap' &&
+          command['preserve_artwork'] != false) {
+        final a = command['first'], b = command['second'];
+        if (tracked == a) {
+          tracked = b as int;
+        } else if (tracked == b) {
+          tracked = a as int;
+        }
+      }
+    }
+    final result = await _enqueue(
+      () => native.send(
+        'request',
+        op: 17,
+        input: Uint8List.fromList(
+          utf8.encode(jsonEncode({'revision': revision, 'commands': commands})),
+        ),
+      ),
+    );
+    if (result != null) {
+      final palette = state['palette'] as List? ?? [];
+      if (color == beforeColor && tracked != null && tracked < palette.length) {
+        final p = List<int>.from(palette[tracked] as List);
+        color = (p[3] << 24) | (p[0] << 16) | (p[1] << 8) | p[2];
+      }
+      _scheduleRecovery();
+      status = 'Palette updated';
+      _notify();
+    }
+    return result != null;
+  }
+
+  Future<void> restorePalettePreview() async {
+    if (ready && !drawing && !playing) {
+      await _enqueue(() => native.send('request', op: 2), quiet: true);
+    }
+  }
+
   Future<void> addNamedColor(String name, int value) async {
     await edits([
       {
