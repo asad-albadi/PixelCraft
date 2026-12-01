@@ -1,0 +1,318 @@
+//! Atomic palette transformations, evaluated against original colors and indices.
+use super::{ColorMode, Document, Pixel, Pixels};
+use std::{collections::HashMap, sync::Arc};
+
+#[derive(Clone, Copy, Debug)]
+pub enum PaletteAdjustment {
+    Rgb {
+        delta: [i16; 3],
+    },
+    /// Hue is in degrees; saturation/lightness are relative offsets in -1..=1.
+    Hsl {
+        hue_degrees: f32,
+        saturation: f32,
+        lightness: f32,
+    },
+}
+
+impl PaletteAdjustment {
+    fn validate(self) -> Result<(), String> {
+        if let Self::Hsl {
+            hue_degrees,
+            saturation,
+            lightness,
+        } = self
+            && (!hue_degrees.is_finite()
+                || !saturation.is_finite()
+                || !lightness.is_finite()
+                || saturation.abs() > 1.
+                || lightness.abs() > 1.)
+        {
+            return Err("Use finite hue and saturation/lightness offsets between -1 and 1".into());
+        }
+        Ok(())
+    }
+    fn color(self, p: Pixel) -> Pixel {
+        match self {
+            Self::Rgb { delta } => [
+                (i32::from(p[0]) + i32::from(delta[0])).clamp(0, 255) as u8,
+                (i32::from(p[1]) + i32::from(delta[1])).clamp(0, 255) as u8,
+                (i32::from(p[2]) + i32::from(delta[2])).clamp(0, 255) as u8,
+                p[3],
+            ],
+            Self::Hsl {
+                hue_degrees,
+                saturation,
+                lightness,
+            } => {
+                let [r, g, b] = [p[0], p[1], p[2]].map(|c| f32::from(c) / 255.);
+                let max = r.max(g).max(b);
+                let min = r.min(g).min(b);
+                let d = max - min;
+                let l = (max + min) / 2.;
+                let s = if d == 0. {
+                    0.
+                } else {
+                    d / (1. - (2. * l - 1.).abs())
+                };
+                let h = if d == 0. {
+                    0.
+                } else if max == r {
+                    ((g - b) / d).rem_euclid(6.)
+                } else if max == g {
+                    (b - r) / d + 2.
+                } else {
+                    (r - g) / d + 4.
+                };
+                let h = (h + hue_degrees.rem_euclid(360.) / 60.).rem_euclid(6.);
+                let s = (s + saturation).clamp(0., 1.);
+                let l = (l + lightness).clamp(0., 1.);
+                let c = (1. - (2. * l - 1.).abs()) * s;
+                let x = c * (1. - (h.rem_euclid(2.) - 1.).abs());
+                let channels = match h as u8 {
+                    0 => [c, x, 0.],
+                    1 => [x, c, 0.],
+                    2 => [0., c, x],
+                    3 => [0., x, c],
+                    4 => [x, 0., c],
+                    _ => [c, 0., x],
+                };
+                let rgb = channels.map(|v| ((v + l - c / 2.) * 255.).round().clamp(0., 255.) as u8);
+                [rgb[0], rgb[1], rgb[2], p[3]]
+            }
+        }
+    }
+}
+
+impl Document {
+    pub fn adjust_palette_entries(
+        &mut self,
+        slots: &[usize],
+        adjustment: PaletteAdjustment,
+        recolor_rgba: bool,
+    ) -> Result<(), String> {
+        adjustment.validate()?;
+        if slots.is_empty() || slots.len() > 256 || slots.iter().any(|&i| i >= self.palette.len()) {
+            return Err("Select 1–256 valid palette entries".into());
+        }
+        let mut selected = vec![false; self.palette.len()];
+        for &i in slots {
+            selected[i] = true;
+        }
+        let transform = |colors: &[Pixel]| {
+            colors
+                .iter()
+                .enumerate()
+                .map(|(i, &p)| {
+                    if selected.get(i) == Some(&true) {
+                        adjustment.color(p)
+                    } else {
+                        p
+                    }
+                })
+                .collect::<Vec<_>>()
+        };
+        let colors = transform(&self.palette);
+        let frames = self.frame_palettes.iter().map(|p| transform(p)).collect();
+        self.replace_palette_colors(colors, frames, recolor_rgba)
+    }
+
+    pub fn swap_palette_entries(
+        &mut self,
+        first: usize,
+        second: usize,
+        preserve_artwork: bool,
+    ) -> Result<(), String> {
+        if first >= self.palette.len() || second >= self.palette.len() {
+            return Err("Invalid palette position".into());
+        }
+        if first == second {
+            return Ok(());
+        }
+        if self
+            .frame_palettes
+            .iter()
+            .any(|p| !p.is_empty() && (first >= p.len() || second >= p.len()))
+        {
+            return Err("A frame palette is missing the selected swatches".into());
+        }
+        if preserve_artwork {
+            let mut order = (0..self.palette.len()).collect::<Vec<_>>();
+            order.swap(first, second);
+            self.permute_palette(&order)?;
+            return Ok(());
+        }
+        if self.color_mode == ColorMode::Indexed
+            && [first, second].contains(&self.transparent_index)
+        {
+            return Err(
+                "The transparent entry can only be swapped while preserving artwork".into(),
+            );
+        }
+        let mut colors = self.palette.clone();
+        colors.swap(first, second);
+        let mut frames = self.frame_palettes.clone();
+        for p in &mut frames {
+            if !p.is_empty() {
+                p.swap(first, second);
+            }
+        }
+        self.replace_palette_colors(colors, frames, true)
+    }
+
+    fn replace_palette_colors(
+        &mut self,
+        colors: Vec<Pixel>,
+        frames: Vec<Vec<Pixel>>,
+        recolor_rgba: bool,
+    ) -> Result<(), String> {
+        let indexed = self.color_mode == ColorMode::Indexed;
+        let recolor = indexed || (recolor_rgba && self.color_mode == ColorMode::Rgba);
+        let old = self.clone();
+        let mut next = self.clone();
+        next.palette = colors;
+        next.frame_palettes = frames;
+        if recolor {
+            // Build maps before any mutation; duplicate RGBA values cannot imply two targets.
+            let maps=(0..old.durations.len()).map(|f| {
+                let mut map=HashMap::new();
+                for (&a,&b) in old.palette_for(f).iter().zip(next.palette_for(f)) {
+                    if let Some(previous)=map.insert(a,b) && previous!=b && !indexed {
+                        return Err("Duplicate palette colors have conflicting replacements; use indexed mode or select all duplicates".to_string());
+                    }
+                }
+                Ok(map)
+            }).collect::<Result<Vec<_>,String>>()?;
+            let mut shared = HashMap::new();
+            for (li, layer) in next.layers.iter_mut().enumerate() {
+                for (f, (pixels, meta)) in
+                    layer.cels.iter_mut().zip(&mut layer.cel_meta).enumerate()
+                {
+                    let palette = old.palette_for(f);
+                    let updated = next
+                        .frame_palettes
+                        .get(f)
+                        .filter(|p| !p.is_empty())
+                        .unwrap_or(&next.palette);
+                    let source = &old.layers[li].cels[f];
+                    let mut effective = palette.to_vec();
+                    if indexed && !layer.background {
+                        if let Some(c) = effective.get_mut(old.transparent_index) {
+                            c[3] = 0;
+                        }
+                    }
+                    let resolve = |i: usize, p: Pixel| {
+                        if indexed {
+                            let slot = meta
+                                .indices
+                                .as_ref()
+                                .and_then(|v| v.get(i))
+                                .map(|&s| s as usize)
+                                .filter(|&s| effective.get(s) == Some(&p))
+                                .unwrap_or_else(|| super::nearest(p, &effective));
+                            let mut c = updated.get(slot).copied().unwrap_or(p);
+                            if slot == old.transparent_index && !layer.background {
+                                c[3] = 0;
+                            }
+                            c
+                        } else {
+                            maps[f].get(&p).copied().unwrap_or(p)
+                        }
+                    };
+                    let key = (
+                        source.backing_id(),
+                        meta.indices.as_ref().map(Arc::as_ptr),
+                        effective.clone(),
+                        updated.clone(),
+                        layer.background,
+                    );
+                    if let Some(cached) = shared.get(&key) {
+                        *pixels = Pixels::clone(cached);
+                    } else {
+                        let mut raster = source.clone();
+                        // Sparse clear pixels stay clear unless authored indices identify an opaque slot.
+                        if source.is_dense() || layer.background {
+                            for (i, p) in source.iter().copied().enumerate() {
+                                let c = resolve(i, p);
+                                if c != p {
+                                    raster.set(i, c);
+                                }
+                            }
+                        } else {
+                            source.visit_nonclear(|i, p| {
+                                let c = resolve(i, p);
+                                if c != p {
+                                    raster.set(i, c);
+                                }
+                            });
+                            if indexed && let Some(indices) = &meta.indices {
+                                for (i, &slot) in indices.iter().enumerate() {
+                                    if source[i] == super::CLEAR
+                                        && slot as usize != old.transparent_index
+                                    {
+                                        let c = resolve(i, super::CLEAR);
+                                        if c != super::CLEAR {
+                                            raster.set(i, c);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        *pixels = raster;
+                        if key.0.is_some() {
+                            shared.insert(key, pixels.clone());
+                        }
+                    }
+                    for p in &mut meta.outside {
+                        p.color = if indexed {
+                            p.palette_slot
+                                .and_then(|s| updated.get(s as usize).copied())
+                                .map(|mut c| {
+                                    if p.palette_slot == Some(old.transparent_index as u8)
+                                        && !layer.background
+                                    {
+                                        c[3] = 0;
+                                    }
+                                    c
+                                })
+                                .unwrap_or_else(|| {
+                                    maps[f].get(&p.color).copied().unwrap_or(p.color)
+                                })
+                        } else {
+                            maps[f].get(&p.color).copied().unwrap_or(p.color)
+                        };
+                    }
+                }
+            }
+            for (si, set) in next.tilesets.iter_mut().enumerate() {
+                for (ti, tile) in set.tiles.iter_mut().enumerate() {
+                    let source = &old.tilesets[si].tiles[ti];
+                    for (i, p) in source.iter().copied().enumerate() {
+                        let c = if indexed {
+                            source
+                                .matching_slot(i, &old.palette, old.transparent_index)
+                                .and_then(|slot| next.palette.get(slot as usize).copied())
+                                .map(|mut c| {
+                                    if source.matching_slot(i, &old.palette, old.transparent_index)
+                                        == Some(old.transparent_index as u8)
+                                    {
+                                        c[3] = 0;
+                                    }
+                                    c
+                                })
+                                .unwrap_or_else(|| maps[0].get(&p).copied().unwrap_or(p))
+                        } else {
+                            maps[0].get(&p).copied().unwrap_or(p)
+                        };
+                        if c != p {
+                            tile.pixels.set(i, c);
+                        }
+                    }
+                }
+            }
+        }
+        next.validate()?;
+        *self = next;
+        Ok(())
+    }
+}

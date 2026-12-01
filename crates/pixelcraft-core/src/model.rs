@@ -16,6 +16,8 @@ pub use indexed_conversion::{IndexedDithering, IndexedFit};
 mod layer_conversion;
 mod layer_operations;
 mod layer_order;
+mod palette_edit;
+pub use palette_edit::PaletteAdjustment;
 mod palette_span;
 mod palette_tools;
 pub use palette_tools::PaletteSort;
