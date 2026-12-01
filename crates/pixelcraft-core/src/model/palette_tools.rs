@@ -119,6 +119,11 @@ impl Document {
                 *new = before[old];
             }
         };
+        self.normalize_palette_layout();
+        if !self.palette_layout.is_empty() {
+            let old = self.palette_layout.clone();
+            self.palette_layout = order.iter().map(|&i| old[i]).collect();
+        }
         reorder(&mut self.palette);
         for palette in &mut self.frame_palettes {
             reorder(palette);

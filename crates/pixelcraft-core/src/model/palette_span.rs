@@ -190,6 +190,11 @@ impl Document {
             names[remap[slot] - low] = next.palette_names[slot].clone();
         }
         next.palette_names.splice(low..=high, names);
+        if !next.palette_layout.is_empty() {
+            next.palette_layout
+                .splice(low..=high, std::iter::repeat_n(None, steps));
+            next.normalize_palette_layout();
+        }
         next.transparent_index = remap.get(transparent).copied().unwrap_or(transparent);
         next.drawing_index = self.drawing_index.and_then(|slot| remap.get(slot).copied());
         if indexed {
