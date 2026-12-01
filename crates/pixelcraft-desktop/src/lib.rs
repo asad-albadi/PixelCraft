@@ -2403,6 +2403,7 @@ if ui.pc_button("Capture selection as tile").clicked(){capture=true;}});
             || self.editor_filter.is_some()
             || self.text_draft.is_some()
             || self.palette_conversion.is_some()
+            || self.palette_editor.is_some()
             || self.profile_dialog.is_some()
             || self.selection_tools.open()
             || self.rename_frame.is_some()

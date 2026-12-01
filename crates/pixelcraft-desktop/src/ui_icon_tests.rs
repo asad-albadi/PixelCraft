@@ -4843,3 +4843,35 @@ fn palette_editor_footer_is_reachable_at_desktop_display_scales() {
         }
     }
 }
+
+#[test]
+fn palette_editor_blocks_canvas_edits_while_preview_is_open() {
+    let ctx = egui::Context::default();
+    let mut app = PixelCraft::with_context(&ctx, None);
+    app.replace(Document::new(8, 8), None);
+    app.zoom = 10.;
+    app.open_palette_editor();
+    let before = app.session.doc.clone();
+    let p = Pos2::new(275., 275.);
+    for events in [
+        vec![],
+        vec![
+            egui::Event::PointerMoved(p),
+            egui::Event::PointerButton {
+                pos: p,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Default::default(),
+            },
+        ],
+    ] {
+        let mut output = ctx.run_ui(input(Vec2::splat(600.), 1., events), |ui| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ui, |ui| app.canvas(ui));
+        });
+        output.textures_delta.clear();
+    }
+    assert_eq!(app.session.doc, before);
+    assert!(app.session.undo.is_empty());
+}

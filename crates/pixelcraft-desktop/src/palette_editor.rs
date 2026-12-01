@@ -6,6 +6,12 @@ use std::sync::{
     mpsc,
 };
 
+type PaletteSwap = (usize, usize, bool);
+struct PaletteRollback {
+    working: Document,
+    swaps: Vec<PaletteSwap>,
+    slot_map: Vec<usize>,
+}
 pub(super) struct PaletteEditor {
     source: Document,
     generation: u64,
@@ -20,6 +26,9 @@ pub(super) struct PaletteEditor {
     worker: Option<mpsc::Receiver<Result<(Document, egui::ColorImage), String>>>,
     cancelled: Arc<AtomicBool>,
     slot_map: Vec<usize>,
+    swaps: Vec<PaletteSwap>,
+    rollback: Option<PaletteRollback>,
+    notice: Option<String>,
     dirty: bool,
     error: Option<String>,
     board: bool,
@@ -35,8 +44,54 @@ impl Drop for PaletteEditor {
 }
 impl PaletteEditor {
     fn swap_entries(&mut self, a: usize, b: usize, preserve: bool) -> Result<(), String> {
-        self.working.swap_palette_entries(a, b, preserve)?;
+        if self.swaps.len() >= 32 {
+            return Err("Apply these swaps before adding more".into());
+        }
+        if a >= self.working.palette.len() || b >= self.working.palette.len() {
+            return Err("Invalid palette position".into());
+        }
+        if a == b {
+            return Ok(());
+        }
+        if self
+            .working
+            .frame_palettes
+            .iter()
+            .any(|p| a >= p.len() || b >= p.len())
+        {
+            return Err("A frame palette is missing the selected swatches".into());
+        }
+        if !preserve
+            && self.working.color_mode == ColorMode::Indexed
+            && [a, b].contains(&self.working.transparent_index)
+        {
+            return Err(
+                "The transparent entry can only be swapped while preserving artwork".into(),
+            );
+        }
+        if !preserve && self.working.color_mode == ColorMode::Grayscale {
+            return Err("Convert to RGB or indexed color before recoloring artwork".into());
+        }
+        self.rollback = Some(PaletteRollback {
+            working: self.working.clone(),
+            swaps: self.swaps.clone(),
+            slot_map: self.slot_map.clone(),
+        });
+        // Only mirror small palette metadata here. Raster work belongs to the cancellable worker.
         if preserve {
+            self.working.palette_layout = (0..self.working.palette.len())
+                .map(|i| Some(self.working.palette_cell(i)))
+                .collect();
+            self.working.palette_layout.swap(a, b);
+            self.working
+                .palette_names
+                .resize(self.working.palette.len(), String::new());
+            self.working.palette_names.swap(a, b);
+            if self.working.transparent_index == a {
+                self.working.transparent_index = b;
+            } else if self.working.transparent_index == b {
+                self.working.transparent_index = a;
+            }
             for slot in &mut self.slot_map {
                 if *slot == a {
                     *slot = b;
@@ -45,10 +100,21 @@ impl PaletteEditor {
                 }
             }
         }
+        self.working.palette.swap(a, b);
+        for p in &mut self.working.frame_palettes {
+            p.swap(a, b);
+        }
+        self.swaps.push((a, b, preserve));
         Ok(())
     }
     fn edited(&self) -> Result<Document, String> {
-        let mut next = self.working.clone();
+        let mut next = self.source.clone();
+        for &(a, b, preserve) in &self.swaps {
+            next.swap_palette_entries_until(a, b, preserve, || {
+                self.cancelled.load(Ordering::Relaxed)
+            })?;
+        }
+        next.palette_layout = self.working.palette_layout.clone();
         if !self.selected.is_empty() {
             let adjustment = if self.use_hsl {
                 PaletteAdjustment::Hsl {
@@ -89,6 +155,9 @@ impl PixelCraft {
             worker: None,
             cancelled: Arc::new(AtomicBool::new(false)),
             slot_map: (0..self.session.doc.palette.len()).collect(),
+            swaps: Vec::new(),
+            rollback: None,
+            notice: None,
             dirty: true,
             error: None,
             board: false,
@@ -175,6 +244,7 @@ impl PixelCraft {
                     if !e.dirty {
                         match result {
                             Ok((doc, image)) => {
+                                e.rollback = None;
                                 e.texture = Some(ctx.load_texture(
                                     "palette-batch-preview",
                                     image,
@@ -184,7 +254,21 @@ impl PixelCraft {
                                 e.error = None;
                             }
                             Err(error) => {
-                                e.error = Some(error);
+                                if let Some(PaletteRollback {
+                                    working,
+                                    swaps,
+                                    slot_map,
+                                }) = e.rollback.take()
+                                {
+                                    e.working = working;
+                                    e.swaps = swaps;
+                                    e.slot_map = slot_map;
+                                    e.notice = Some(error);
+                                    e.dirty = true;
+                                    e.error = None;
+                                } else {
+                                    e.error = Some(error);
+                                }
                                 e.prepared = None;
                                 e.texture = None;
                             }
@@ -208,181 +292,226 @@ impl PixelCraft {
                 .max_height((ctx.content_rect().height() - 230.).max(100.))
                 .min_scrolled_height((ctx.content_rect().height() - 230.).clamp(100., 470.))
                 .show(ui, |ui| {
-                    ui.label("Select colors to edit together • applies across all frames");
-                    ui.horizontal(|ui| {
-                        changed |= ui
-                            .selectable_value(&mut e.board, false, "Swatches")
-                            .changed();
-                        changed |= ui
-                            .selectable_value(&mut e.board, true, "Spatial board")
-                            .changed();
-                    });
-                    if e.board {
-                        changed |= palette_board(ui, &mut e, self.session.frame);
-                    } else {
-                        let display = e
-                            .prepared
-                            .as_ref()
-                            .unwrap_or(&e.working)
-                            .palette_for(self.session.frame)
-                            .to_vec();
-                        egui::ScrollArea::vertical()
-                            .id_salt("palette-edit-swatches")
-                            .max_height(180.)
-                            .show(ui, |ui| {
-                                ui.horizontal_wrapped(|ui| {
-                                    for (slot, &p) in
-                                        display.iter().take(e.working.palette.len()).enumerate()
-                                    {
-                                        let selected = e.selected.contains(&slot);
-                                        let r = ui.add(
-                                            egui::Button::new(if selected { "✓" } else { " " })
-                                                .fill(Color32::from_rgba_unmultiplied(
-                                                    p[0], p[1], p[2], p[3],
-                                                ))
-                                                .min_size(Vec2::splat(32.))
-                                                .selected(selected),
-                                        );
-                                        let name = e
-                                            .working
-                                            .palette_names
-                                            .get(slot)
-                                            .filter(|s| !s.is_empty())
-                                            .cloned()
-                                            .unwrap_or_else(|| format!("Color {slot}"));
-                                        r.widget_info(|| {
-                                            egui::WidgetInfo::selected(
-                                                egui::WidgetType::Checkbox,
-                                                true,
-                                                selected,
-                                                name.clone(),
-                                            )
-                                        });
-                                        if r.on_hover_text(format!(
-                                            "{name} • #{:02X}{:02X}{:02X}",
-                                            p[0], p[1], p[2]
-                                        ))
-                                        .clicked()
+                    ui.add_enabled_ui(e.rollback.is_none(), |ui| {
+                        ui.label("Select colors to edit together • applies across all frames");
+                        ui.horizontal(|ui| {
+                            changed |= ui
+                                .selectable_value(&mut e.board, false, "Swatches")
+                                .changed();
+                            changed |= ui
+                                .selectable_value(&mut e.board, true, "Spatial board")
+                                .changed();
+                        });
+                        if e.board {
+                            changed |= palette_board(ui, &mut e, self.session.frame);
+                        } else {
+                            let display = e
+                                .prepared
+                                .as_ref()
+                                .unwrap_or(&e.working)
+                                .palette_for(self.session.frame)
+                                .to_vec();
+                            egui::ScrollArea::vertical()
+                                .id_salt("palette-edit-swatches")
+                                .max_height(180.)
+                                .show(ui, |ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        for (slot, &p) in
+                                            display.iter().take(e.working.palette.len()).enumerate()
                                         {
+                                            let selected = e.selected.contains(&slot);
+                                            let r = ui.add(
+                                                egui::Button::new(" ")
+                                                    .fill(Color32::from_rgba_unmultiplied(
+                                                        p[0], p[1], p[2], p[3],
+                                                    ))
+                                                    .min_size(Vec2::splat(32.))
+                                                    .selected(selected),
+                                            );
                                             if selected {
-                                                e.selected.retain(|&i| i != slot);
-                                            } else {
-                                                e.selected.push(slot);
+                                                let contrast = if p[3] < 128 {
+                                                    ui.visuals().text_color()
+                                                } else if u32::from(p[0]) * 299
+                                                    + u32::from(p[1]) * 587
+                                                    + u32::from(p[2]) * 114
+                                                    > 128000
+                                                {
+                                                    Color32::BLACK
+                                                } else {
+                                                    Color32::WHITE
+                                                };
+                                                let center = r.rect.center();
+                                                ui.painter().line_segment(
+                                                    [
+                                                        center + Vec2::new(-6., 0.),
+                                                        center + Vec2::new(-2., 4.),
+                                                    ],
+                                                    Stroke::new(2., contrast),
+                                                );
+                                                ui.painter().line_segment(
+                                                    [
+                                                        center + Vec2::new(-2., 4.),
+                                                        center + Vec2::new(6., -5.),
+                                                    ],
+                                                    Stroke::new(2., contrast),
+                                                );
                                             }
-                                            e.anchor = slot;
-                                            e.cell = e.working.palette_cell(slot);
-                                            changed = true;
+                                            let name = e
+                                                .working
+                                                .palette_names
+                                                .get(slot)
+                                                .filter(|s| !s.is_empty())
+                                                .cloned()
+                                                .unwrap_or_else(|| format!("Color {slot}"));
+                                            r.widget_info(|| {
+                                                egui::WidgetInfo::selected(
+                                                    egui::WidgetType::Checkbox,
+                                                    true,
+                                                    selected,
+                                                    name.clone(),
+                                                )
+                                            });
+                                            if r.on_hover_text(format!(
+                                                "{name} • #{:02X}{:02X}{:02X}",
+                                                p[0], p[1], p[2]
+                                            ))
+                                            .clicked()
+                                            {
+                                                if selected {
+                                                    e.selected.retain(|&i| i != slot);
+                                                } else {
+                                                    e.selected.push(slot);
+                                                }
+                                                e.anchor = slot;
+                                                e.cell = e.working.palette_cell(slot);
+                                                changed = true;
+                                            }
+                                        }
+                                    });
+                                });
+                        }
+                        ui.horizontal(|ui| {
+                            if ui.button("Select all").clicked() {
+                                e.selected = (0..e.working.palette.len()).collect();
+                                changed = true;
+                            }
+                            if ui.button("Clear selection").clicked() {
+                                e.selected.clear();
+                                changed = true;
+                            }
+                            ui.label(format!("{} selected", e.selected.len()));
+                        });
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            changed |= ui.selectable_value(&mut e.use_hsl, false, "RGB").changed();
+                            changed |= ui.selectable_value(&mut e.use_hsl, true, "HSL").changed();
+                        });
+                        ui.scope(|ui| {
+                            ui.spacing_mut().slider_width =
+                                (ui.available_width() - 150.).clamp(100., 360.);
+                            ui.visuals_mut().selection.bg_fill = self.colors().accent;
+                            ui.visuals_mut().widgets.inactive.bg_fill = self.colors().accent;
+                            if e.use_hsl {
+                                for (i, label) in ["Hue °", "Saturation %", "Lightness %"]
+                                    .into_iter()
+                                    .enumerate()
+                                {
+                                    let range = if i == 0 { -360. ..=360. } else { -100. ..=100. };
+                                    changed |= ui
+                                        .add(egui::Slider::new(&mut e.hsl[i], range).text(label))
+                                        .changed();
+                                }
+                            } else {
+                                for (i, label) in ["Red", "Green", "Blue"].into_iter().enumerate() {
+                                    changed |= ui
+                                        .add(
+                                            egui::Slider::new(&mut e.rgb[i], -255..=255)
+                                                .text(label),
+                                        )
+                                        .changed();
+                                }
+                            }
+                        });
+                        if e.source.color_mode == ColorMode::Rgba {
+                            changed |= ui
+                                .checkbox(
+                                    &mut e.recolor,
+                                    "Also recolor matching pixels in artwork (exact RGBA)",
+                                )
+                                .changed();
+                        }
+                        if e.selected.len() == 2 {
+                            let [a, b] = [e.selected[0], e.selected[1]];
+                            ui.horizontal_wrapped(|ui| {
+                                for (preserve, label) in [
+                                    (true, "Swap positions • keep artwork"),
+                                    (false, "Swap colors • recolor artwork"),
+                                ] {
+                                    if !preserve && e.source.color_mode == ColorMode::Grayscale {
+                                        continue;
+                                    }
+                                    if ui.button(label).clicked() {
+                                        match e.swap_entries(a, b, preserve) {
+                                            Ok(()) => changed = true,
+                                            Err(error) => e.error = Some(error),
                                         }
                                     }
-                                });
+                                }
                             });
-                    }
-                    ui.horizontal(|ui| {
-                        if ui.button("Select all").clicked() {
-                            e.selected = (0..e.working.palette.len()).collect();
-                            changed = true;
                         }
-                        if ui.button("Clear selection").clicked() {
-                            e.selected.clear();
-                            changed = true;
-                        }
-                        ui.label(format!("{} selected", e.selected.len()));
-                    });
-                    ui.separator();
-                    ui.horizontal(|ui| {
-                        changed |= ui.selectable_value(&mut e.use_hsl, false, "RGB").changed();
-                        changed |= ui.selectable_value(&mut e.use_hsl, true, "HSL").changed();
-                    });
-                    if e.use_hsl {
-                        for (i, label) in ["Hue °", "Saturation %", "Lightness %"]
-                            .into_iter()
-                            .enumerate()
-                        {
-                            let range = if i == 0 { -360. ..=360. } else { -100. ..=100. };
-                            changed |= ui
-                                .add(egui::Slider::new(&mut e.hsl[i], range).text(label))
-                                .changed();
-                        }
-                    } else {
-                        for (i, label) in ["Red", "Green", "Blue"].into_iter().enumerate() {
-                            changed |= ui
-                                .add(egui::Slider::new(&mut e.rgb[i], -255..=255).text(label))
-                                .changed();
-                        }
-                    }
-                    if e.source.color_mode == ColorMode::Rgba {
-                        changed |= ui
-                            .checkbox(
-                                &mut e.recolor,
-                                "Also recolor matching pixels in artwork (exact RGBA)",
-                            )
-                            .changed();
-                    }
-                    if e.selected.len() == 2 {
-                        let [a, b] = [e.selected[0], e.selected[1]];
-                        ui.horizontal_wrapped(|ui| {
-                            for (preserve, label) in [
-                                (true, "Swap positions • keep artwork"),
-                                (false, "Swap colors • recolor artwork"),
-                            ] {
-                                if ui.button(label).clicked() {
-                                    match e.swap_entries(a, b, preserve) {
+                        if e.board {
+                            ui.separator();
+                            ui.label(format!("Anchor: color {} • move to empty cell", e.anchor));
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::DragValue::new(&mut e.cell[0])
+                                        .range(-256..=256)
+                                        .prefix("Q "),
+                                );
+                                ui.add(
+                                    egui::DragValue::new(&mut e.cell[1])
+                                        .range(-256..=256)
+                                        .prefix("R "),
+                                );
+                                if ui.button("Move selected color").clicked() {
+                                    match e.working.move_palette_cell(e.anchor, e.cell) {
                                         Ok(()) => changed = true,
                                         Err(error) => e.error = Some(error),
                                     }
                                 }
+                            });
+                            if ui.button("Arrange around selected color…").clicked() {
+                                e.confirm_arrange = true;
                             }
-                        });
-                    }
-                    if e.board {
-                        ui.separator();
-                        ui.label(format!("Anchor: color {} • move to empty cell", e.anchor));
-                        ui.horizontal(|ui| {
-                            ui.add(
-                                egui::DragValue::new(&mut e.cell[0])
-                                    .range(-256..=256)
-                                    .prefix("Q "),
-                            );
-                            ui.add(
-                                egui::DragValue::new(&mut e.cell[1])
-                                    .range(-256..=256)
-                                    .prefix("R "),
-                            );
-                            if ui.button("Move selected color").clicked() {
-                                match e.working.move_palette_cell(e.anchor, e.cell) {
-                                    Ok(()) => changed = true,
-                                    Err(error) => e.error = Some(error),
-                                }
-                            }
-                        });
-                        if ui.button("Arrange around selected color…").clicked() {
-                            e.confirm_arrange = true;
-                        }
-                        if e.confirm_arrange {
-                            ui.label(
+                            if e.confirm_arrange {
+                                ui.label(
                                 "Replace manual positions with an OKLab similarity arrangement?",
                             );
-                            ui.horizontal(|ui| {
-                                if ui.button("Replace arrangement").clicked() {
-                                    match e.working.arrange_palette_around(e.anchor) {
-                                        Ok(()) => changed = true,
-                                        Err(error) => e.error = Some(error),
+                                ui.horizontal(|ui| {
+                                    if ui.button("Replace arrangement").clicked() {
+                                        match e.working.arrange_palette_around(e.anchor) {
+                                            Ok(()) => changed = true,
+                                            Err(error) => e.error = Some(error),
+                                        }
+                                        e.confirm_arrange = false;
                                     }
-                                    e.confirm_arrange = false;
-                                }
-                                if ui.button("Keep manual layout").clicked() {
-                                    e.confirm_arrange = false;
-                                }
-                            });
+                                    if ui.button("Keep manual layout").clicked() {
+                                        e.confirm_arrange = false;
+                                    }
+                                });
+                            }
                         }
-                    }
-                    if let Some(error) = &e.error {
-                        ui.colored_label(ui.visuals().error_fg_color, error);
-                    }
-                    if e.worker.is_some() {
-                        ui.spinner();
-                        ui.label("Updating preview…");
-                    }
+                        if let Some(notice) = &e.notice {
+                            ui.colored_label(ui.visuals().error_fg_color, notice);
+                        }
+                        if let Some(error) = &e.error {
+                            ui.colored_label(ui.visuals().error_fg_color, error);
+                        }
+                        if e.worker.is_some() {
+                            ui.spinner();
+                            ui.label("Updating preview…");
+                        }
+                    });
                 });
             ui.separator();
             ui.horizontal_wrapped(|ui| {
@@ -393,7 +522,10 @@ impl PixelCraft {
                     )
                     .clicked();
                 cancel = ui.button("Cancel").clicked();
-                if ui.button("Reset adjustments").clicked() {
+                if ui
+                    .add_enabled(e.rollback.is_none(), egui::Button::new("Reset adjustments"))
+                    .clicked()
+                {
                     e.rgb = [0; 3];
                     e.hsl = [0.; 3];
                     changed = true;
@@ -426,6 +558,9 @@ impl PixelCraft {
                 worker: None,
                 cancelled: Arc::clone(&e.cancelled),
                 slot_map: e.slot_map.clone(),
+                swaps: e.swaps.clone(),
+                rollback: None,
+                notice: None,
                 dirty: false,
                 error: None,
                 board: false,
@@ -572,7 +707,12 @@ fn palette_board(ui: &mut egui::Ui, e: &mut PaletteEditor, frame: usize) -> bool
                 }
                 if cell != cells[i] {
                     match e.working.move_palette_cell(i, cell) {
-                        Ok(()) => changed = true,
+                        Ok(()) => {
+                            if e.anchor == i {
+                                e.cell = cell;
+                            }
+                            changed = true;
+                        }
                         Err(error) => e.error = Some(error),
                     }
                 }
