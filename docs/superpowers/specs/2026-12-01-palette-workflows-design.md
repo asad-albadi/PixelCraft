@@ -1,6 +1,6 @@
 # Palette batch editing and spatial organizer — issue #31
 
-Status: proposed design; product implementation has not started.
+Status: approved and implemented; see `docs/palette-workflows-validation.md` for verification and scope.
 
 ## Intent
 Make related colors easier to edit and organize on desktop and Android, using the same Rust document operations. Address Tiktalik’s comment on #31 without forcing indexed mode or a particular cell shape on every artist.
