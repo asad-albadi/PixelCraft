@@ -188,6 +188,15 @@ impl Registry {
             }
             20 => selection::apply(session, &input)?,
             17 => commands::apply(session, &input)?,
+            32 => {
+                let shown = commands::preview(session, &input)?;
+                let rgba = shown
+                    .composite(session.editor.frame)
+                    .into_iter()
+                    .flatten()
+                    .collect::<Vec<_>>();
+                return Ok((serde_json::to_vec(&json!({"palette":shown.palette_for(session.editor.frame),"cells":(0..shown.palette.len()).map(|i|shown.palette_cell(i)).collect::<Vec<_>>(),"rgba":rgba})).map_err(|e|e.to_string())?,6));
+            }
             18 => {
                 use pixelcraft_core::model::BrushShape;
                 let shape = match a {
@@ -401,7 +410,7 @@ impl MobileSession {
             .ok_or_else(|| "Editor revision exhausted; save and reopen".into())
     }
     fn state(&self, h: u64) -> Value {
-        json!({"session":h,"revision":self.revision,"width":self.editor.doc.width,"height":self.editor.doc.height,"frame":self.editor.frame,"frames":self.editor.doc.durations.len(),"durations":self.editor.doc.durations,"tags":self.editor.doc.tags,"mode":self.editor.doc.color_mode,"palette":self.editor.doc.palette,"palette_names":self.editor.doc.palette_names,"frame_names":(0..self.editor.doc.durations.len()).map(|f|self.editor.doc.frame_name(f).unwrap_or("")).collect::<Vec<_>>(),"references":self.editor.doc.references.iter().enumerate().map(|(index,r)|json!({"index":index,"name":r.name,"width":r.width,"height":r.height,"x":r.x,"y":r.y,"scale":r.scale,"scale_y":r.options.scale_y,"behind":r.behind,"floating":r.floating,"opacity":r.opacity,"visible":r.visible,"locked":r.options.locked})).collect::<Vec<_>>(),"tilesets":self.editor.doc.tilesets.iter().enumerate().map(|(index,t)|json!({"index":index,"name":t.name,"width":t.width,"height":t.height,"count":t.tiles.len()})).collect::<Vec<_>>(),"layer":self.editor.layer,"layers":self.editor.doc.layers.iter().map(|l| json!({"tileset":l.tileset,"name":l.name,"visible":l.visible,"locked":l.locked,"group":l.group,"opacity":l.opacity,"linked":l.cel_meta[self.editor.frame].artwork_link.and_then(|id|l.cel_meta.iter().enumerate().find(|(f,m)|*f!=self.editor.frame&&m.artwork_link==Some(id)).map(|(f,_)|f)),"blend":l.blend})).collect::<Vec<_>>(),"undo":self.editor.undo.len(),"redo":self.editor.redo.len(),"brush_shape":self.editor.doc.brush_shape,"selection":self.editor.selection,"has_clipboard":self.clipboard.is_some(),"dirty":self.editor.doc != self.editor.saved})
+        json!({"session":h,"revision":self.revision,"width":self.editor.doc.width,"height":self.editor.doc.height,"frame":self.editor.frame,"frames":self.editor.doc.durations.len(),"durations":self.editor.doc.durations,"tags":self.editor.doc.tags,"mode":self.editor.doc.color_mode,"palette_slot_count":self.editor.doc.palette.len(),"palette":self.editor.doc.palette_for(self.editor.frame),"palette_layout":(0..self.editor.doc.palette.len()).map(|i|self.editor.doc.palette_cell(i)).collect::<Vec<_>>(),"palette_names":self.editor.doc.palette_names,"frame_names":(0..self.editor.doc.durations.len()).map(|f|self.editor.doc.frame_name(f).unwrap_or("")).collect::<Vec<_>>(),"references":self.editor.doc.references.iter().enumerate().map(|(index,r)|json!({"index":index,"name":r.name,"width":r.width,"height":r.height,"x":r.x,"y":r.y,"scale":r.scale,"scale_y":r.options.scale_y,"behind":r.behind,"floating":r.floating,"opacity":r.opacity,"visible":r.visible,"locked":r.options.locked})).collect::<Vec<_>>(),"tilesets":self.editor.doc.tilesets.iter().enumerate().map(|(index,t)|json!({"index":index,"name":t.name,"width":t.width,"height":t.height,"count":t.tiles.len()})).collect::<Vec<_>>(),"layer":self.editor.layer,"layers":self.editor.doc.layers.iter().map(|l| json!({"tileset":l.tileset,"name":l.name,"visible":l.visible,"locked":l.locked,"group":l.group,"opacity":l.opacity,"linked":l.cel_meta[self.editor.frame].artwork_link.and_then(|id|l.cel_meta.iter().enumerate().find(|(f,m)|*f!=self.editor.frame&&m.artwork_link==Some(id)).map(|(f,_)|f)),"blend":l.blend})).collect::<Vec<_>>(),"undo":self.editor.undo.len(),"redo":self.editor.redo.len(),"brush_shape":self.editor.doc.brush_shape,"selection":self.editor.selection,"has_clipboard":self.clipboard.is_some(),"dirty":self.editor.doc != self.editor.saved})
     }
     fn stroke(
         &mut self,

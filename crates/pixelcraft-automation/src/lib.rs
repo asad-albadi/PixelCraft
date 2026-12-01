@@ -89,9 +89,9 @@ pub fn inspect_revision(d: &Document, revision: &str) -> Value {
             "opacity":layer.opacity,"blend":layer.blend})
     }).collect();
     let mut info = json!({"revision":revision,"document_id":d.editor_id.to_string(),
-        "capabilities":{"stable_targets":true,"command_preview":1},
+        "capabilities":{"stable_targets":true,"command_preview":1,"palette_workflows":1},
         "width":d.width,"height":d.height,"frames":d.durations,"layers":layers,
-        "tags":d.tags,"slices":d.slices,"palette":d.palette,"references":d.references.iter()
+        "tags":d.tags,"slices":d.slices,"palette":d.palette,"palette_names":d.palette_names,"palette_layout":(0..d.palette.len()).map(|i|d.palette_cell(i)).collect::<Vec<_>>(),"references":d.references.iter()
             .map(|r|json!({"name":r.name,"x":r.x,"y":r.y,"scale":r.scale,"opacity":r.opacity}))
             .collect::<Vec<_>>()});
     if d.has_frame_names() {
@@ -284,6 +284,67 @@ pub fn apply_command_batch_until(
             Ok(frame)
         };
         match c["op"].as_str().ok_or("Missing command op")? {
+            "palette-adjust" => {
+                let slots = c["slots"]
+                    .as_array()
+                    .filter(|v| !v.is_empty() && v.len() <= 256)
+                    .ok_or("Select 1–256 palette entries")?;
+                let slots = slots
+                    .iter()
+                    .map(|v| {
+                        v.as_u64()
+                            .and_then(|v| usize::try_from(v).ok())
+                            .ok_or("Invalid palette slot")
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                let adjustment = match c["space"].as_str().ok_or("Choose rgb or hsl")? {
+                    "rgb" => PaletteAdjustment::Rgb {
+                        delta: serde_json::from_value(c["delta"].clone())
+                            .map_err(|_| "Expected three RGB offsets")?,
+                    },
+                    "hsl" => {
+                        let delta: [f32; 3] = serde_json::from_value(c["delta"].clone())
+                            .map_err(|_| "Expected three HSL offsets")?;
+                        PaletteAdjustment::Hsl {
+                            hue_degrees: delta[0],
+                            saturation: delta[1],
+                            lightness: delta[2],
+                        }
+                    }
+                    _ => return Err("Choose rgb or hsl".into()),
+                };
+                let recolor = c
+                    .get("recolor")
+                    .map(|v| v.as_bool().ok_or("Invalid recolor option"))
+                    .transpose()?
+                    .unwrap_or(false);
+                out.adjust_palette_entries_until(&slots, adjustment, recolor, || {
+                    deadline.is_some_and(|d| std::time::Instant::now() >= d)
+                })?;
+            }
+            "palette-swap" => {
+                let preserve = c
+                    .get("preserve_artwork")
+                    .map(|v| v.as_bool().ok_or("Invalid preserve-artwork option"))
+                    .transpose()?
+                    .unwrap_or(true);
+                out.swap_palette_entries_until(
+                    number(c, "first")?,
+                    number(c, "second")?,
+                    preserve,
+                    || deadline.is_some_and(|d| std::time::Instant::now() >= d),
+                )?;
+            }
+            "palette-layout" => {
+                let cells = c["cells"]
+                    .as_array()
+                    .filter(|v| v.len() <= out.palette.len() && v.len() <= 256)
+                    .ok_or("Invalid palette layout size")?;
+                out.palette_layout = serde_json::from_value(Value::Array(cells.clone()))
+                    .map_err(|_| "Invalid palette cells")?;
+                out.validate()?;
+            }
+            "palette-arrange" => out.arrange_palette_around(number(c, "anchor")?)?,
             "convert-rgb" => {
                 let tile_frame = if c.get("frame").is_some() || c.get("cel_id").is_some() {
                     frame()?
@@ -1355,7 +1416,7 @@ pub const OPERATIONS: &[&str] = &[
     "palette-export",
     "palette-convert",
 ];
-pub const CLI_HELP: &str = "PixelCraft headless tools\n  pixelcraft --cli OPERATION '{JSON arguments}'\n  pixelcraft --cli OPERATION --input FILE --output FILE [--options '{JSON}']\n  pixelcraft --mcp [--live BRIDGE_CONFIG] [--project-root DIRECTORY]\nOperations: batch, create, commands, inspect, render, edit, save, save-as, export, import, import-sequence, import-grid, batch-tags, atlas, palette-import, palette-export, palette-convert\nPaths: input, output; atlas and import-sequence use inputs (JSON array), palette-import uses palette.\nExport: format=png|png-sequence|tileset-atlas|bmp|ico|pcx|qoi|tga|jpeg|webp|svg|css|gif|mp4|fli|flc|sheet|pixel|aseprite; scale is a positive integer; frame is zero-based. MP4 requires FFmpeg with libx264 on PATH.\nBatch takes steps: [{operation, arguments}], dry_run (optional), and overwrite (optional). Export steps are preflighted before any writes.\nTileset atlas export takes a PNG output and optional layers (zero-based array) and columns; it defaults to visible tilemap layers.\nSave takes input and revision; save-as also takes output.\nGrid options: width,height or columns,rows; offset_x,offset_y,spacing_x,spacing_y; order (row_major or column_major), include_partial, layers, skip_transparent, duration (ms, default 100).\nSheet options: scale,layout (rows/columns/horizontal/vertical/packed),width,height,columns,rows,padding,trim,tag,preset (Generic/Godot/Unity/Unity + Godot),layers (zero-based indices),frame_range (inclusive zero-based pair, intersected with tag).\nExport format=sheet also accepts extrude (0–256 pixels before scaling) and slice (exact authored name), split_slices (true uses output as a directory), split_layers, split_grid, filename_template, tag_template, border_padding, shape_padding, inner_padding, and trim_by_grid.\nAtlas options: layout (Rows/MaxRects),width,padding,trim,deduplicate,power_of_two,metadata (array/hash/none).\nEdits: revision from inspect, edits:[{layer,frame,x,y,color:[r,g,b,a]}].\nCreate: width,height,output (must not exist), optional background RGBA. Commands: revision,commands:[{op,...}]. Ops: convert-rgb, convert-grayscale(method=luma|hsv|hsl), convert-indexed (dithering=none|floyd-steinberg, factor=0..1, fit_criteria=default|rgb|linear-rgb|xyz|lab, transparent slot, optional palette), add-group(name,parent), add-layer(name,parent), set-layer(layer,name,visible,locked,opacity,parent,blend), fill(layer,frame,x,y,color,tolerance,contiguous), outline(layer,frame,color,corners), shadow(layer,frame,color,offset), move-layer(layer,to), remove-layer(layer), add-frame(frame,duplicate), set-frame(frame,name and/or duration ms), remove-frame(frame), add-tag(tag), set-tag(index,tag), remove-tag(index), shape(layer,frame,kind=line|rectangle|ellipse,x,y,x2,y2,color RGBA,filled). Tags: name,from,to,direction (0 forward/1 reverse/2 pingpong/3 reverse pingpong),repeat (0 infinite),color RGB. All indices start at 0. File commands use input/output; live commands require the live-inspect revision and are one Undo step. Live-create takes width,height, optional background RGBA and a live revision; Undo restores the previous artwork.\nMCP exposes these operations and live-inspect, live-render, live-edit, live-commands, live-create, live-undo, live-redo, live-save, live-save-as and live-export. Live access must first be enabled in the editor's Workflow tools.\n";
+pub const CLI_HELP: &str = "PixelCraft headless tools\n  pixelcraft --cli OPERATION '{JSON arguments}'\n  pixelcraft --cli OPERATION --input FILE --output FILE [--options '{JSON}']\n  pixelcraft --mcp [--live BRIDGE_CONFIG] [--project-root DIRECTORY]\nOperations: batch, create, commands, inspect, render, edit, save, save-as, export, import, import-sequence, import-grid, batch-tags, atlas, palette-import, palette-export, palette-convert\nPaths: input, output; atlas and import-sequence use inputs (JSON array), palette-import uses palette.\nExport: format=png|png-sequence|tileset-atlas|bmp|ico|pcx|qoi|tga|jpeg|webp|svg|css|gif|mp4|fli|flc|sheet|pixel|aseprite; scale is a positive integer; frame is zero-based. MP4 requires FFmpeg with libx264 on PATH.\nBatch takes steps: [{operation, arguments}], dry_run (optional), and overwrite (optional). Export steps are preflighted before any writes.\nTileset atlas export takes a PNG output and optional layers (zero-based array) and columns; it defaults to visible tilemap layers.\nSave takes input and revision; save-as also takes output.\nGrid options: width,height or columns,rows; offset_x,offset_y,spacing_x,spacing_y; order (row_major or column_major), include_partial, layers, skip_transparent, duration (ms, default 100).\nSheet options: scale,layout (rows/columns/horizontal/vertical/packed),width,height,columns,rows,padding,trim,tag,preset (Generic/Godot/Unity/Unity + Godot),layers (zero-based indices),frame_range (inclusive zero-based pair, intersected with tag).\nExport format=sheet also accepts extrude (0–256 pixels before scaling) and slice (exact authored name), split_slices (true uses output as a directory), split_layers, split_grid, filename_template, tag_template, border_padding, shape_padding, inner_padding, and trim_by_grid.\nAtlas options: layout (Rows/MaxRects),width,padding,trim,deduplicate,power_of_two,metadata (array/hash/none).\nEdits: revision from inspect, edits:[{layer,frame,x,y,color:[r,g,b,a]}].\nCreate: width,height,output (must not exist), optional background RGBA. Commands: revision,commands:[{op,...}]. Ops: convert-rgb, convert-grayscale(method=luma|hsv|hsl), convert-indexed (dithering=none|floyd-steinberg, factor=0..1, fit_criteria=default|rgb|linear-rgb|xyz|lab, transparent slot, optional palette), add-group(name,parent), add-layer(name,parent), set-layer(layer,name,visible,locked,opacity,parent,blend), fill(layer,frame,x,y,color,tolerance,contiguous), outline(layer,frame,color,corners), shadow(layer,frame,color,offset), move-layer(layer,to), remove-layer(layer), add-frame(frame,duplicate), set-frame(frame,name and/or duration ms), remove-frame(frame), add-tag(tag), set-tag(index,tag), remove-tag(index), shape(layer,frame,kind=line|rectangle|ellipse,x,y,x2,y2,color RGBA,filled). Tags: name,from,to,direction (0 forward/1 reverse/2 pingpong/3 reverse pingpong),repeat (0 infinite),color RGB. All indices start at 0. File commands use input/output; live commands require the live-inspect revision and are one Undo step. Live-create takes width,height, optional background RGBA and a live revision; Undo restores the previous artwork.\nPalette commands: palette-adjust(slots,space=rgb|hsl,delta,recolor), palette-swap(first,second,preserve_artwork), palette-layout(cells), palette-arrange(anchor). RGB delta uses byte offsets; HSL uses hue degrees and saturation/lightness offsets in -1..1.\nMCP exposes these operations and live-inspect, live-render, live-edit, live-commands, live-create, live-undo, live-redo, live-save, live-save-as and live-export. Live access must first be enabled in the editor's Workflow tools.\n";
 pub fn render_document(d: &Document, f: usize) -> Result<Value, String> {
     render_preview(d, f, &Value::Null, &document_revision(d), MAX_PIXELS)
 }

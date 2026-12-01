@@ -37,6 +37,7 @@ pub(super) fn apply(session: &mut MobileSession, bytes: &[u8]) -> Result<(), Str
                 doc.palette.len() - 1
             }
         };
+        doc.normalize_palette_layout();
         doc.set_palette_color(index, color);
         doc.palette_names.resize(doc.palette.len(), String::new());
         doc.palette_names[index] = name.to_string();
@@ -52,7 +53,8 @@ pub(super) fn apply(session: &mut MobileSession, bytes: &[u8]) -> Result<(), Str
             "add-frame" => frames += 1,
             "remove-layer" => layers = layers.saturating_sub(1),
             "remove-frame" => frames = frames.saturating_sub(1),
-            "convert-rgb" | "convert-grayscale" | "convert-indexed" => {
+            "convert-rgb" | "convert-grayscale" | "convert-indexed" | "palette-adjust"
+            | "palette-swap" => {
                 let conversion_bytes = session
                     .editor
                     .doc
@@ -61,14 +63,23 @@ pub(super) fn apply(session: &mut MobileSession, bytes: &[u8]) -> Result<(), Str
                     .saturating_mul(layers)
                     .saturating_mul(frames)
                     .saturating_mul(8);
-                if conversion_bytes > RASTER_BUDGET {
+                let tile_bytes = session
+                    .editor
+                    .doc
+                    .tilesets
+                    .iter()
+                    .flat_map(|set| &set.tiles)
+                    .fold(0usize, |sum, tile| {
+                        sum.saturating_add(tile.len().saturating_mul(8))
+                    });
+                if conversion_bytes.saturating_add(tile_bytes) > RASTER_BUDGET {
                     return Err("Color conversion exceeds the mobile allocation budget".into());
                 }
             }
-            "set-layer" | "move-layer" | "set-frame" | "link-cel" | "unlink-cel"
-            | "clear-cel-range" | "set-range-duration" | "add-tag" | "set-tag" | "remove-tag"
-            | "shape" | "fill" | "stroke" | "clear-region" | "copy-region" | "move-region"
-            | "recolor-region" | "edit-tile-pixel" => {}
+            "palette-layout" | "palette-arrange" | "set-layer" | "move-layer" | "set-frame"
+            | "link-cel" | "unlink-cel" | "clear-cel-range" | "set-range-duration" | "add-tag"
+            | "set-tag" | "remove-tag" | "shape" | "fill" | "stroke" | "clear-region"
+            | "copy-region" | "move-region" | "recolor-region" | "edit-tile-pixel" => {}
             _ => return Err("This editing command is not exposed on Android".into()),
         }
         if layers > 32 || frames > 64 {
@@ -277,4 +288,69 @@ mod tests {
         apply(&mut s,br#"{"revision":1,"commands":[{"op":"shape","kind":"line","layer":0,"frame":0,"x":0,"y":0,"x2":0,"y2":0,"color":[255,255,255,255]},{"op":"copy-region","layer":0,"frame":0,"x":0,"y":0,"width":1,"height":1,"to_x":2,"to_y":2}]}"#).unwrap();
         assert_eq!(s.editor.doc.layers[0].cels[0][2 * 8 + 2], [0; 4]);
     }
+}
+
+#[cfg(test)]
+mod palette_tests {
+    use super::*;
+    fn session() -> MobileSession {
+        MobileSession {
+            editor: EditorSession::new(Document::new(2, 2)),
+            stroke: None,
+            revision: 1,
+            raster_pixels: RASTER_BUDGET / 4,
+            clipboard: None,
+            prepared_import: None,
+        }
+    }
+    #[test]
+    fn palette_preview_does_not_commit_and_bulk_apply_is_one_undo() {
+        let mut s = session();
+        let original = s.editor.doc.clone();
+        let packet=serde_json::to_vec(&json!({"revision":1,"commands":[{"op":"palette-adjust","slots":[1],"space":"rgb","delta":[10,0,0]}]})).unwrap();
+        let shown = preview(&s, &packet).unwrap();
+        assert_ne!(shown.palette, s.editor.doc.palette);
+        assert_eq!(s.revision, 1);
+        assert!(s.editor.undo.is_empty());
+        apply(&mut s, &packet).unwrap();
+        assert_eq!(s.editor.doc, shown);
+        assert_eq!(s.editor.undo.len(), 1);
+        assert_ne!(s.editor.doc, original);
+        assert!(preview(&s, &packet).is_err());
+    }
+    #[test]
+    fn palette_preview_rejects_nonpalette_commands() {
+        let s = session();
+        assert!(preview(&s, br#"{"revision":1,"commands":[{"op":"add-layer"}]}"#).is_err());
+    }
+}
+
+/// A palette-only transaction on a temporary session: no revision, history or save effects.
+pub(super) fn preview(session: &MobileSession, bytes: &[u8]) -> Result<Document, String> {
+    if bytes.len() > 64 * 1024 {
+        return Err("Command packet exceeds the mobile budget".into());
+    }
+    let packet: Value = serde_json::from_slice(bytes).map_err(|_| "Invalid palette packet")?;
+    if packet["commands"].as_array().is_none_or(|commands| {
+        commands.is_empty()
+            || commands.len() > 32
+            || commands.iter().any(|c| {
+                !matches!(
+                    c["op"].as_str(),
+                    Some("palette-adjust" | "palette-swap" | "palette-layout" | "palette-arrange")
+                )
+            })
+    }) {
+        return Err("Preview accepts palette commands only".into());
+    }
+    let mut temporary = MobileSession {
+        editor: EditorSession::new(session.editor.doc.clone()),
+        stroke: None,
+        revision: session.revision,
+        raster_pixels: session.raster_pixels,
+        clipboard: None,
+        prepared_import: None,
+    };
+    apply(&mut temporary, bytes)?;
+    Ok(temporary.editor.doc)
 }

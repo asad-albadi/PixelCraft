@@ -197,6 +197,17 @@ void _worker(List<Object> init) {
           session = (state['session'] as num).toInt();
         } else if (response.$1 == 6) {
           result['value'] = jsonDecode(utf8.decode(response.$2));
+          if (command['op'] == 32) {
+            final value = result['value'] as Map;
+            result['palettePreview'] = {
+              'palette': value['palette'],
+              'cells': value['cells'],
+            };
+            result['paletteRgba'] = TransferableTypedData.fromList([
+              Uint8List.fromList(List<int>.from(value['rgba'] as List)),
+            ]);
+            result.remove('value');
+          }
         } else if (response.$1 == 5) {
           result['recovery'] = TransferableTypedData.fromList([response.$2]);
         } else if (response.$1 == 3) {
@@ -225,7 +236,9 @@ void _worker(List<Object> init) {
           0,
         ),
       );
-      result['rgba'] = TransferableTypedData.fromList([frame.$2]);
+      result['rgba'] =
+          result.remove('paletteRgba') ??
+          TransferableTypedData.fromList([frame.$2]);
       if (command['onion'] == true && command['action'] != 'preview') {
         final image = native.read(native.request(session, 21, 1, 1, 0));
         result['onion'] = TransferableTypedData.fromList([image.$2]);
