@@ -651,6 +651,9 @@ impl PixelCraft {
         egui::Frame::NONE
             .inner_margin(egui::Margin::symmetric(10, 0))
             .show(ui, |ui| {
+                if ui.pc_button("Palette editor…").clicked() {
+                    self.open_palette_editor();
+                }
                 if !heading(ui, "Colors") {
                     return;
                 }
