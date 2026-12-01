@@ -70,3 +70,22 @@ fn palette_permutation_keeps_default_board_identity_and_short_layout_ramps_are_s
     assert_eq!(d.palette_cell(0), [-1, 0]);
     d.validate().unwrap();
 }
+
+#[test]
+fn palette_layout_migrations_keep_unselected_effective_positions() {
+    let mut d = Document::new(1, 1);
+    d.palette_layout = vec![Some([-1, 0])];
+    let before = d.palette_cell(1);
+    d.normalize_palette_layout();
+    assert_eq!(d.palette_cell(1), before);
+    let mut d = Document::new(1, 1);
+    let tail = d.palette_cell(5);
+    d.replace_palette_span(2, 4, 5).unwrap();
+    assert_eq!(d.palette_cell(7), tail);
+    let mut d = Document::new(1, 1);
+    d.import_palette(vec![CLEAR, [255, 0, 0, 255], [0, 0, 255, 255]])
+        .unwrap();
+    let next = d.indexed_conversion(None, 2, None).unwrap();
+    assert_eq!(next.palette_cell(0), [2, 0]);
+    assert_eq!(next.palette_cell(1), [1, 0]);
+}

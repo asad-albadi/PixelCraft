@@ -180,6 +180,9 @@ impl Document {
                 "The transparent entry can only be swapped while preserving artwork".into(),
             );
         }
+        if self.color_mode == ColorMode::Grayscale {
+            return Err("Convert to RGB or indexed color before recoloring artwork".into());
+        }
         let mut colors = self.palette.clone();
         colors.swap(first, second);
         let mut frames = self.frame_palettes.clone();
@@ -201,6 +204,12 @@ impl Document {
         recolor_rgba: bool,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<(), String> {
+        if colors == self.palette && frames == self.frame_palettes {
+            return Ok(());
+        }
+        if self.color_mode == ColorMode::Grayscale && recolor_rgba {
+            return Err("Convert to RGB or indexed color before recoloring artwork".into());
+        }
         let indexed = self.color_mode == ColorMode::Indexed;
         let recolor = indexed || (recolor_rgba && self.color_mode == ColorMode::Rgba);
         let old = self.clone();
@@ -237,12 +246,98 @@ impl Document {
                 };
                 frame_maps.push(id);
             }
-            let base_map = old
-                .palette
-                .iter()
-                .copied()
-                .zip(next.palette.iter().copied())
-                .collect::<HashMap<_, _>>();
+            let mut base_map = HashMap::new();
+            for (&a, &b) in old.palette.iter().zip(&next.palette) {
+                if let Some(previous) = base_map.insert(a, b)
+                    && previous != b
+                    && !indexed
+                    && old.tilesets.iter().any(|set| !set.tiles.is_empty())
+                {
+                    return Err("Duplicate palette colors have conflicting tile replacements; use indexed mode or select all duplicates".into());
+                }
+            }
+            // Account for all output raster variants before materializing any implicit clear pixels.
+            // Keep masks, references, indices and off-canvas metadata in the fixed part of the budget.
+            let mut skeleton = old.clone();
+            for layer in &mut skeleton.layers {
+                for pixels in &mut layer.cels {
+                    *pixels = Pixels::empty(pixels.len());
+                }
+            }
+            for set in &mut skeleton.tilesets {
+                for tile in &mut set.tiles {
+                    tile.pixels = Pixels::empty(tile.len());
+                }
+            }
+            let mut projected = skeleton.stored_pixels_until(cancelled)?;
+            drop(skeleton);
+            let mut seen_cels = std::collections::HashSet::new();
+            for layer in &old.layers {
+                for (f, (source, meta)) in layer.cels.iter().zip(&layer.cel_meta).enumerate() {
+                    if cancelled() {
+                        return Err("Palette edit cancelled".into());
+                    }
+                    let variant = frame_maps[f];
+                    let key = (
+                        source.backing_id(),
+                        meta.indices.as_ref().map(Arc::as_ptr),
+                        variant,
+                        layer.background,
+                        source.len(),
+                    );
+                    if !seen_cels.insert(key) {
+                        continue;
+                    }
+                    let expands = if indexed && layer.background {
+                        old.palette_for(f)
+                            .iter()
+                            .zip(next.palette_for(f))
+                            .any(|(&a, &b)| a == super::CLEAR && b != super::CLEAR)
+                    } else {
+                        !indexed
+                            && maps[variant]
+                                .get(&super::CLEAR)
+                                .is_some_and(|&p| p != super::CLEAR)
+                    };
+                    let size =
+                        if expands || (indexed && meta.indices.is_some() && !source.is_dense()) {
+                            source.len().div_ceil(super::PIXEL_BLOCK) * super::PIXEL_BLOCK
+                        } else {
+                            source.allocation_pixels()
+                        };
+                    projected = projected.saturating_add(size);
+                    if projected > super::MAX_DOCUMENT_PIXELS {
+                        return Err("Palette edit exceeds the document allocation budget".into());
+                    }
+                }
+            }
+            let mut seen_tiles = std::collections::HashSet::new();
+            for tile in old.tilesets.iter().flat_map(|set| &set.tiles) {
+                if cancelled() {
+                    return Err("Palette edit cancelled".into());
+                }
+                let key = (
+                    tile.backing_id(),
+                    tile.indices.as_ref().map(Arc::as_ptr),
+                    tile.len(),
+                );
+                if !seen_tiles.insert(key) {
+                    continue;
+                }
+                let expands = base_map
+                    .get(&super::CLEAR)
+                    .is_some_and(|&p| p != super::CLEAR);
+                let size =
+                    if expands || (indexed && tile.indices.is_some() && !tile.pixels.is_dense()) {
+                        tile.len().div_ceil(super::PIXEL_BLOCK) * super::PIXEL_BLOCK
+                    } else {
+                        tile.pixels.allocation_pixels()
+                    };
+                projected = projected.saturating_add(size);
+                if projected > super::MAX_DOCUMENT_PIXELS {
+                    return Err("Palette edit exceeds the document allocation budget".into());
+                }
+            }
             let mut shared = HashMap::new();
             for (li, layer) in next.layers.iter_mut().enumerate() {
                 for (f, (pixels, meta)) in
@@ -277,6 +372,9 @@ impl Document {
                             let Some(slot) = slot else {
                                 return p;
                             };
+                            if palette.get(slot) == updated.get(slot) {
+                                return p;
+                            }
                             let mut c = updated.get(slot).copied().unwrap_or(p);
                             if slot == old.transparent_index && !layer.background {
                                 c[3] = 0;
@@ -289,9 +387,9 @@ impl Document {
                     let key = (
                         source.backing_id(),
                         meta.indices.as_ref().map(Arc::as_ptr),
-                        effective.clone(),
-                        updated.clone(),
+                        frame_maps[f],
                         layer.background,
+                        source.len(),
                     );
                     if let Some(cached) = shared.get(&key) {
                         *pixels = Pixels::clone(cached);
@@ -344,13 +442,12 @@ impl Document {
                             }
                         }
                         *pixels = raster;
-                        if key.0.is_some() {
-                            shared.insert(key, pixels.clone());
-                        }
+                        shared.insert(key, pixels.clone());
                     }
                     for p in &mut meta.outside {
                         p.color = if indexed {
                             p.palette_slot
+                                .filter(|&s| palette.get(s as usize) != updated.get(s as usize))
                                 .and_then(|s| updated.get(s as usize).copied())
                                 .map(|mut c| {
                                     if p.palette_slot == Some(old.transparent_index as u8)
@@ -361,6 +458,9 @@ impl Document {
                                     c
                                 })
                                 .unwrap_or_else(|| {
+                                    if p.palette_slot.is_some() {
+                                        return p.color;
+                                    }
                                     maps[frame_maps[f]]
                                         .get(&p.color)
                                         .copied()
@@ -415,9 +515,7 @@ impl Document {
                             tile.pixels.set(i, c);
                         }
                     }
-                    if key.0.is_some() {
-                        shared_tiles.insert(key, tile.pixels.clone());
-                    }
+                    shared_tiles.insert(key, tile.pixels.clone());
                 }
             }
         }

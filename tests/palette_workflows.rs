@@ -239,3 +239,120 @@ fn palette_swap_can_cancel_without_changing_artwork() {
     assert!(d.swap_palette_entries_until(0, 1, true, || true).is_err());
     assert_eq!(d, before);
 }
+
+#[test]
+fn palette_neutral_adjustment_does_not_rewrite_cached_frame_pixels() {
+    let red = [200, 0, 0, 255];
+    let blue = [0, 0, 200, 255];
+    let mut d = Document::new(1, 1);
+    d.import_palette(vec![CLEAR, red, blue]).unwrap();
+    d.set_color_mode(ColorMode::Indexed);
+    d.set_pixel(0, 0, 0, red);
+    d.add_frame(0, true);
+    d.frame_palettes = vec![d.palette.clone(), vec![CLEAR, blue, red]];
+    let before = d.clone();
+    d.adjust_palette_entries(&[1], PaletteAdjustment::Rgb { delta: [0; 3] }, false)
+        .unwrap();
+    assert_eq!(d, before);
+}
+#[test]
+fn palette_clear_expansion_is_preflighted_before_raster_allocation() {
+    use std::cell::Cell;
+    let mut d = Document::new(8000, 8000);
+    d.import_palette(vec![CLEAR, [255, 0, 0, 255]]).unwrap();
+    d.add_frame(0, false);
+    d.add_frame(1, false);
+    d.frame_palettes = vec![
+        vec![CLEAR, [255, 0, 0, 255]],
+        vec![CLEAR, [0, 255, 0, 255]],
+        vec![CLEAR, [0, 0, 255, 255]],
+    ];
+    let before = d.clone();
+    let count = Cell::new(0);
+    let error = d
+        .swap_palette_entries_until(0, 1, false, || {
+            count.set(count.get() + 1);
+            count.get() > 20
+        })
+        .unwrap_err();
+    assert!(error.contains("allocation budget"), "{error}");
+    assert_eq!(d, before);
+}
+#[test]
+fn palette_raw_tiles_reject_conflicting_base_color_mappings() {
+    let red = [200, 0, 0, 255];
+    let mut d = Document::new(1, 1);
+    d.import_palette(vec![red, red]).unwrap();
+    d.frame_palettes = vec![vec![[0, 200, 0, 255], [0, 0, 200, 255]]];
+    d.tilesets.push(Tileset {
+        editor_id: Default::default(),
+        name: "Legacy".into(),
+        width: 1,
+        height: 1,
+        tiles: vec![vec![red].into()],
+    });
+    let before = d.clone();
+    assert!(
+        d.adjust_palette_entries(&[1], PaletteAdjustment::Rgb { delta: [10, 0, 0] }, true)
+            .is_err()
+    );
+    assert_eq!(d, before);
+}
+
+#[test]
+fn palette_batch_does_not_rewrite_unselected_stale_frame_cache() {
+    use std::sync::Arc;
+    let red = [200, 0, 0, 255];
+    let blue = [0, 0, 200, 255];
+    let mut d = Document::new(2, 1);
+    d.import_palette(vec![CLEAR, red, blue]).unwrap();
+    d.set_color_mode(ColorMode::Indexed);
+    d.set_pixel(0, 0, 0, red);
+    d.set_pixel(0, 0, 1, blue);
+    d.add_frame(0, true);
+    d.frame_palettes = vec![d.palette.clone(), vec![CLEAR, blue, red]];
+    d.layers[0].cel_meta[1].indices = Some(Arc::new(vec![1, 2]));
+    d.layers[0].cel_meta[1].outside.push(OutsidePixel {
+        x: -1,
+        y: 0,
+        color: blue,
+        palette_slot: Some(2),
+    });
+    d.adjust_palette_entries(&[1], PaletteAdjustment::Rgb { delta: [10, 0, 0] }, false)
+        .unwrap();
+    assert_eq!(d.layers[0].cels[1][0], [10, 0, 200, 255]);
+    assert_eq!(d.layers[0].cels[1][1], blue);
+    assert_eq!(d.layers[0].cel_meta[1].outside[0].color, blue);
+}
+
+#[test]
+fn palette_duplicate_clear_background_expansion_is_preflighted() {
+    use std::cell::Cell;
+    let mut d = Document::new(8000, 8000);
+    d.import_palette(vec![CLEAR, CLEAR, [255, 0, 0, 255]])
+        .unwrap();
+    d.color_mode = ColorMode::Indexed;
+    d.add_frame(0, false);
+    d.add_frame(1, false);
+    d.layers[0].background = true;
+    d.frame_palettes = vec![
+        vec![CLEAR, CLEAR, [255, 0, 0, 255]],
+        vec![CLEAR, CLEAR, [0, 255, 0, 255]],
+        vec![CLEAR, CLEAR, [0, 0, 255, 255]],
+    ];
+    let before = d.clone();
+    let count = Cell::new(0);
+    let error = d
+        .adjust_palette_entries_until(
+            &[0],
+            PaletteAdjustment::Rgb { delta: [10, 0, 0] },
+            false,
+            || {
+                count.set(count.get() + 1);
+                count.get() > 20
+            },
+        )
+        .unwrap_err();
+    assert!(error.contains("allocation budget"), "{error}");
+    assert_eq!(d, before);
+}

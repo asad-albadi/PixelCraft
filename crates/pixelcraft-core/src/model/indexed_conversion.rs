@@ -348,7 +348,7 @@ impl Document {
             next.palette_names.clear();
             next.palette_layout.clear();
         }
-        next.normalize_palette_layout();
+        next.materialize_palette_layout();
         let base = reserve(&mut next.palette, previous, transparent);
         next.palette_names.resize(next.palette.len(), String::new());
         next.palette_names.swap(base.from, base.to);

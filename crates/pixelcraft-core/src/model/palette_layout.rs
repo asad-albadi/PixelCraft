@@ -105,6 +105,12 @@ impl Document {
         self.palette_layout = cells;
         Ok(())
     }
+    pub(super) fn materialize_palette_layout(&mut self) {
+        let cells = (0..self.palette.len())
+            .map(|i| Some(self.palette_cell(i)))
+            .collect();
+        self.palette_layout = cells;
+    }
     pub fn normalize_palette_layout(&mut self) {
         if self.palette_layout.is_empty() {
             return;
@@ -120,10 +126,15 @@ impl Document {
             if self.palette_layout.get(i).copied().flatten().is_some() {
                 continue;
             }
-            let c = (0..65536usize)
-                .map(|j| [(j % 256) as i16, (j / 256) as i16])
-                .find(|p| !occupied.contains(p))
-                .unwrap();
+            let preferred = [(i % 8) as i16, (i / 8) as i16];
+            let c = if !occupied.contains(&preferred) {
+                preferred
+            } else {
+                (0..65536usize)
+                    .map(|j| [(j % 256) as i16, (j / 256) as i16])
+                    .find(|p| !occupied.contains(p))
+                    .unwrap()
+            };
             occupied.insert(c);
             if i == self.palette_layout.len() {
                 self.palette_layout.push(Some(c));
