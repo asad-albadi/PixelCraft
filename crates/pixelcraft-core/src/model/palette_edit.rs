@@ -2,6 +2,99 @@
 use super::{ColorMode, Document, Pixel, Pixels};
 use std::{collections::HashMap, sync::Arc};
 
+fn clear_replacements(before: &[Pixel], after: &[Pixel], transparent: usize) -> [bool; 256] {
+    let mut slots = [false; 256];
+    for (i, (&a, &b)) in before.iter().zip(after).enumerate() {
+        slots[i] = i != transparent && a != b && b != super::CLEAR;
+    }
+    slots
+}
+
+fn used_slots(
+    indices: &Arc<Vec<u8>>,
+    cache: &mut HashMap<usize, [bool; 256]>,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<[bool; 256], String> {
+    let key = Arc::as_ptr(indices) as usize;
+    if let Some(slots) = cache.get(&key) {
+        return Ok(*slots);
+    }
+    let mut slots = [false; 256];
+    for (i, &slot) in indices.iter().enumerate() {
+        if i.is_multiple_of(4096) && cancelled() {
+            return Err("Palette edit cancelled".into());
+        }
+        slots[slot as usize] = true;
+    }
+    cache.insert(key, slots);
+    Ok(slots)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum RasterVariant {
+    Palette(usize),
+    Indexed(usize),
+}
+
+fn indexed_variant(
+    before: &[Pixel],
+    after: &[Pixel],
+    used: [bool; 256],
+    variants: &mut HashMap<Vec<Option<Pixel>>, usize>,
+) -> Option<usize> {
+    // Short frame palettes permit color fallback for missing authored slots.
+    // Such cels must retain the full old/new palette identity, not a slot LUT.
+    if used
+        .iter()
+        .enumerate()
+        .any(|(i, &used)| used && (i >= before.len() || i >= after.len()))
+    {
+        return None;
+    }
+    let key = before
+        .iter()
+        .zip(after)
+        .enumerate()
+        .map(|(i, (&a, &b))| (used[i] && a != b).then_some(b))
+        .collect::<Vec<_>>();
+    let next = variants.len();
+    Some(*variants.entry(key).or_insert(next))
+}
+
+// Charge only blocks that can be materialized by authored clear pixels. The bitset
+// is bounded by the logical raster size, and shared index planes are scanned for
+// slot usage once, even when unrelated frame palette entries differ.
+fn sparse_indexed_allocation(
+    source: &Pixels,
+    indices: &Arc<Vec<u8>>,
+    replacements: &[bool; 256],
+    usage: &mut HashMap<usize, [bool; 256]>,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<usize, String> {
+    let used = used_slots(indices, usage, cancelled)?;
+    if !used.iter().zip(replacements).any(|(&a, &b)| a && b) {
+        return Ok(source.allocation_pixels());
+    }
+    let mut blocks = vec![false; source.len().div_ceil(super::PIXEL_BLOCK)];
+    if let Pixels::Sparse(raster) = source {
+        for (i, &block) in raster.blocks.keys().enumerate() {
+            if i.is_multiple_of(4096) && cancelled() {
+                return Err("Palette edit cancelled".into());
+            }
+            blocks[block] = true;
+        }
+    }
+    for (i, &slot) in indices.iter().enumerate() {
+        if i.is_multiple_of(4096) && cancelled() {
+            return Err("Palette edit cancelled".into());
+        }
+        if replacements[slot as usize] {
+            blocks[i / super::PIXEL_BLOCK] = true;
+        }
+    }
+    Ok((blocks.iter().filter(|&&set| set).count() * (super::PIXEL_BLOCK + 8)).min(source.len()))
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum PaletteAdjustment {
     Rgb {
@@ -271,13 +364,26 @@ impl Document {
             }
             let mut projected = skeleton.stored_pixels_until(cancelled)?;
             drop(skeleton);
+            let mut index_usage = HashMap::new();
+            let mut indexed_variants = HashMap::new();
             let mut seen_cels = std::collections::HashSet::new();
             for layer in &old.layers {
                 for (f, (source, meta)) in layer.cels.iter().zip(&layer.cel_meta).enumerate() {
                     if cancelled() {
                         return Err("Palette edit cancelled".into());
                     }
-                    let variant = frame_maps[f];
+                    let variant = if indexed && let Some(indices) = &meta.indices {
+                        indexed_variant(
+                            old.palette_for(f),
+                            next.palette_for(f),
+                            used_slots(indices, &mut index_usage, cancelled)?,
+                            &mut indexed_variants,
+                        )
+                        .map(RasterVariant::Indexed)
+                        .unwrap_or(RasterVariant::Palette(frame_maps[f]))
+                    } else {
+                        RasterVariant::Palette(frame_maps[f])
+                    };
                     let key = (
                         source.backing_id(),
                         meta.indices.as_ref().map(Arc::as_ptr),
@@ -295,16 +401,34 @@ impl Document {
                             .any(|(&a, &b)| a == super::CLEAR && b != super::CLEAR)
                     } else {
                         !indexed
-                            && maps[variant]
+                            && maps[frame_maps[f]]
                                 .get(&super::CLEAR)
                                 .is_some_and(|&p| p != super::CLEAR)
                     };
-                    let size =
-                        if expands || (indexed && meta.indices.is_some() && !source.is_dense()) {
-                            source.len().div_ceil(super::PIXEL_BLOCK) * super::PIXEL_BLOCK
-                        } else {
-                            source.allocation_pixels()
-                        };
+                    let size = if expands {
+                        source.len().div_ceil(super::PIXEL_BLOCK) * super::PIXEL_BLOCK
+                    } else if indexed
+                        && !source.is_dense()
+                        && let Some(indices) = &meta.indices
+                    {
+                        sparse_indexed_allocation(
+                            source,
+                            indices,
+                            &clear_replacements(
+                                old.palette_for(f),
+                                next.palette_for(f),
+                                if layer.background {
+                                    usize::MAX
+                                } else {
+                                    old.transparent_index
+                                },
+                            ),
+                            &mut index_usage,
+                            cancelled,
+                        )?
+                    } else {
+                        source.allocation_pixels()
+                    };
                     projected = projected.saturating_add(size);
                     if projected > super::MAX_DOCUMENT_PIXELS {
                         return Err("Palette edit exceeds the document allocation budget".into());
@@ -327,12 +451,22 @@ impl Document {
                 let expands = base_map
                     .get(&super::CLEAR)
                     .is_some_and(|&p| p != super::CLEAR);
-                let size =
-                    if expands || (indexed && tile.indices.is_some() && !tile.pixels.is_dense()) {
-                        tile.len().div_ceil(super::PIXEL_BLOCK) * super::PIXEL_BLOCK
-                    } else {
-                        tile.pixels.allocation_pixels()
-                    };
+                let size = if expands {
+                    tile.len().div_ceil(super::PIXEL_BLOCK) * super::PIXEL_BLOCK
+                } else if indexed
+                    && !tile.pixels.is_dense()
+                    && let Some(indices) = &tile.indices
+                {
+                    sparse_indexed_allocation(
+                        &tile.pixels,
+                        indices,
+                        &clear_replacements(&old.palette, &next.palette, old.transparent_index),
+                        &mut index_usage,
+                        cancelled,
+                    )?
+                } else {
+                    tile.pixels.allocation_pixels()
+                };
                 projected = projected.saturating_add(size);
                 if projected > super::MAX_DOCUMENT_PIXELS {
                     return Err("Palette edit exceeds the document allocation budget".into());
@@ -387,7 +521,18 @@ impl Document {
                     let key = (
                         source.backing_id(),
                         meta.indices.as_ref().map(Arc::as_ptr),
-                        frame_maps[f],
+                        if indexed && let Some(indices) = &meta.indices {
+                            indexed_variant(
+                                palette,
+                                updated,
+                                used_slots(indices, &mut index_usage, cancelled)?,
+                                &mut indexed_variants,
+                            )
+                            .map(RasterVariant::Indexed)
+                            .unwrap_or(RasterVariant::Palette(frame_maps[f]))
+                        } else {
+                            RasterVariant::Palette(frame_maps[f])
+                        },
                         layer.background,
                         source.len(),
                     );
@@ -426,16 +571,22 @@ impl Document {
                                 })
                                 .ok_or("Palette edit cancelled")?;
                             if indexed && let Some(indices) = &meta.indices {
-                                for (i, &slot) in indices.iter().enumerate() {
-                                    if i.is_multiple_of(4096) && cancelled() {
-                                        return Err("Palette edit cancelled".into());
-                                    }
-                                    if source[i] == super::CLEAR
-                                        && slot as usize != old.transparent_index
-                                    {
-                                        let c = resolve(i, super::CLEAR);
-                                        if c != super::CLEAR {
-                                            raster.set(i, c);
+                                let replacements =
+                                    clear_replacements(palette, updated, old.transparent_index);
+                                let used = used_slots(indices, &mut index_usage, cancelled)?;
+                                if used.iter().zip(replacements).any(|(&a, b)| a && b) {
+                                    for (i, &slot) in indices.iter().enumerate() {
+                                        if i.is_multiple_of(4096) && cancelled() {
+                                            return Err("Palette edit cancelled".into());
+                                        }
+                                        if replacements[slot as usize]
+                                            && source[i] == super::CLEAR
+                                            && slot as usize != old.transparent_index
+                                        {
+                                            let c = resolve(i, super::CLEAR);
+                                            if c != super::CLEAR {
+                                                raster.set(i, c);
+                                            }
                                         }
                                     }
                                 }
@@ -491,28 +642,65 @@ impl Document {
                         tile.pixels = Pixels::clone(pixels);
                         continue;
                     }
-                    for (i, p) in source.iter().copied().enumerate() {
-                        if i.is_multiple_of(4096) && cancelled() {
-                            return Err("Palette edit cancelled".into());
-                        }
-                        let c = if indexed {
+                    let resolve = |i, p| {
+                        if indexed {
                             source
                                 .matching_slot(i, &old.palette, old.transparent_index)
-                                .and_then(|slot| next.palette.get(slot as usize).copied())
-                                .map(|mut c| {
-                                    if source.matching_slot(i, &old.palette, old.transparent_index)
-                                        == Some(old.transparent_index as u8)
-                                    {
-                                        c[3] = 0;
-                                    }
-                                    c
+                                .and_then(|slot| {
+                                    next.palette.get(slot as usize).copied().map(|mut c| {
+                                        if slot as usize == old.transparent_index {
+                                            c[3] = 0;
+                                        }
+                                        c
+                                    })
                                 })
                                 .unwrap_or_else(|| base_map.get(&p).copied().unwrap_or(p))
                         } else {
                             base_map.get(&p).copied().unwrap_or(p)
-                        };
+                        }
+                    };
+                    let mut visited = 0_usize;
+                    let mut apply = |i, p| {
+                        if visited.is_multiple_of(4096) && cancelled() {
+                            return None;
+                        }
+                        visited += 1;
+                        let c = resolve(i, p);
                         if c != p {
                             tile.pixels.set(i, c);
+                        }
+                        Some(())
+                    };
+                    if source.pixels.is_dense()
+                        || base_map
+                            .get(&super::CLEAR)
+                            .is_some_and(|&p| p != super::CLEAR)
+                    {
+                        for (i, p) in source.iter().copied().enumerate() {
+                            apply(i, p).ok_or("Palette edit cancelled")?;
+                        }
+                    } else {
+                        source
+                            .pixels
+                            .try_visit_nonclear(&mut apply)
+                            .ok_or("Palette edit cancelled")?;
+                        if indexed && let Some(indices) = &source.indices {
+                            let replacements = clear_replacements(
+                                &old.palette,
+                                &next.palette,
+                                old.transparent_index,
+                            );
+                            let used = used_slots(indices, &mut index_usage, cancelled)?;
+                            if used.iter().zip(replacements).any(|(&a, b)| a && b) {
+                                for (i, &slot) in indices.iter().enumerate() {
+                                    if i.is_multiple_of(4096) && cancelled() {
+                                        return Err("Palette edit cancelled".into());
+                                    }
+                                    if replacements[slot as usize] && source[i] == super::CLEAR {
+                                        apply(i, super::CLEAR).ok_or("Palette edit cancelled")?;
+                                    }
+                                }
+                            }
                         }
                     }
                     shared_tiles.insert(key, tile.pixels.clone());

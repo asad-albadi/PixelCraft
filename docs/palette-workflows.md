@@ -4,6 +4,8 @@ Open **Palette editor…** from the desktop Inspector or Android Colors panel. O
 
 Select swatches to edit together. **RGB** changes channels by relative byte offsets; **HSL** changes hue in degrees and saturation/lightness by percentage points. Each frame's palette is adjusted from its own original values, preserving palette animation. Alpha is retained. Preview changes before **Apply**; **Cancel**, closing the dialog or dismissing it leaves the document unchanged. Apply is one Undo step.
 
+The current-frame artwork preview stays above the editing controls on desktop and above Apply/Cancel on Android. Android starts from the current drawing color (the first matching slot if colors repeat), supports exact numeric offsets and **Reset adjustments**, and keeps the draft when rotating, resizing or opening the keyboard. An actual document revision change still invalidates the draft.
+
 Indexed sprites recolor artwork by authored palette index, including duplicate-colored entries. RGB sprites change palette entries by default; enable **Also recolor matching artwork pixels** to replace exact RGBA matches. Conflicting replacements for duplicate RGBA colors are rejected. Grayscale sprites support palette editing and artwork-preserving rearrangement; convert to RGB or indexed mode for artwork recoloring.
 
 With two selected swatches:
@@ -13,11 +15,11 @@ With two selected swatches:
 
 ## Spatial board
 
-The optional hexagonal board gives each swatch six neighbors. It is a separate view of the existing palette, so moving a swatch never changes its indexed slot or artwork. It does not replace the compact Colors panel.
+The optional hexagonal board gives each swatch six neighbors. It is a separate view of the existing palette, so moving a swatch never changes its indexed slot or artwork. On desktop, **Document palette → Spatial** also exposes the saved arrangement as a normal painting picker; **Grid** retains the compact swatches. On Android, the board is currently available inside the palette editor.
 
 On desktop, drag a swatch to an empty cell or focus it and use arrow keys. The Q/R controls provide precise axial coordinates. On Android, long-press and drag a swatch; use the arrow controls for precise moves. Drag empty space to pan and pinch to zoom.
 
-**Arrange around selected color…** proposes a deterministic arrangement by OKLab distance from an anchor. Confirm before replacing manual positions. The anchor stays in place. This is a similarity heuristic, not a guarantee of artistic harmony; manual placement remains available.
+The **active swatch** is the arrangement anchor, shown separately from group selection. **Arrange around active swatch…** proposes a deterministic arrangement by OKLab distance from that anchor. Confirm before replacing manual positions. The anchor stays in place. This is a similarity heuristic, not a guarantee of artistic harmony; manual placement remains available.
 
 Positions follow swatches through palette reordering. Unaffected positions survive ramps and palette growth. Full palette replacement resets the board. Board positions are saved in native `.pixel` projects and shared between desktop and Android. Other formats, including `.aseprite`, preserve their supported artwork/palette data but do not store this PixelCraft-specific layout.
 
@@ -38,3 +40,5 @@ Use the existing `commands` or `live-commands` transaction with the current revi
 RGB offsets use signed channel values; HSL saturation/lightness offsets use −1…1. Layout cells are optional axial coordinate pairs indexed by palette slot. Cells must be unique, with coordinates from −256 to 256 and no more than 256 entries. Omitted positions use the default board layout. Use a complete cell list when replacing a customized layout.
 
 Mobile transactions retain the existing packet, command-count and raster allocation limits. Desktop previews are cancellable and scaled to the GPU limit or 1024 pixels on their longest side. Apply always commits full-resolution artwork; preview scaling does not change the project or export resolution.
+
+The Android worker requests an opt-in binary preview envelope containing small JSON metadata and RGBA8 pixels in one owned buffer. It reuses those pixels instead of compositing the committed frame again. Legacy FFI clients can continue requesting the original JSON response; see `crates/pixelcraft-ffi/include/pixelcraft.h` for layout and ownership.

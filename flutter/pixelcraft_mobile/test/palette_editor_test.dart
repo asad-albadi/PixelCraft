@@ -247,7 +247,7 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.text('Spatial board'));
     await tester.pumpAndSettle();
-    final arrange = find.text('Arrange around selected color…');
+    final arrange = find.text('Arrange around active swatch…');
     await tester.ensureVisible(arrange);
     await tester.tap(arrange);
     await tester.pumpAndSettle();
@@ -296,7 +296,7 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.text('Spatial board'));
     await tester.pumpAndSettle();
-    final move = find.byTooltip('Move selected color →');
+    final move = find.byTooltip('Move active swatch →');
     await tester.ensureVisible(move);
     await tester.tap(move);
     await tester.pumpAndSettle();

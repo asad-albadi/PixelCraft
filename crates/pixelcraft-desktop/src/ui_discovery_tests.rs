@@ -284,3 +284,113 @@ fn actual_recovery_checkbox_edit_survives_editor_preference_reload() {
     );
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn palette_views_render_with_bounded_painting_picker_and_visible_preview() {
+    let directory = std::env::var_os("PIXELCRAFT_DISCOVERY_REVIEW_DIR").map(PathBuf::from);
+    if let Some(directory) = &directory {
+        std::fs::create_dir_all(directory).unwrap();
+    }
+    for (size, dpi) in [(Vec2::new(1000., 760.), 1.), (Vec2::new(683., 384.), 1.25)] {
+        for modal in [false, true] {
+            if !modal && size.y < 500. {
+                continue;
+            }
+            let ctx = egui::Context::default();
+            let mut app = PixelCraft::with_context(&ctx, None);
+            let mut doc = Document::new(16, 16);
+            let colors = vec![
+                [235, 82, 65, 255],
+                [246, 163, 61, 255],
+                [250, 220, 110, 255],
+                [72, 163, 115, 255],
+                [67, 133, 190, 255],
+                [140, 101, 179, 255],
+            ];
+            doc.import_palette(colors.clone()).unwrap();
+            doc.palette_layout = vec![
+                Some([0, 0]),
+                Some([1, 0]),
+                Some([2, 0]),
+                Some([0, 1]),
+                Some([1, 1]),
+                Some([0, 2]),
+            ];
+            for y in 0..16 {
+                for x in 0..16 {
+                    doc.set_pixel(0, 0, y * 16 + x, colors[(x / 4 + y / 4) % 6]);
+                }
+            }
+            app.open_document(doc, None);
+            if modal {
+                app.open_palette_editor();
+            }
+            let mut textures = BTreeMap::new();
+            let mut nearest = std::collections::BTreeSet::new();
+            let mut clicked_heading = modal;
+            let mut clicked_spatial = false;
+            let mut pending = vec![];
+            for step in 0..16 {
+                let mut out = frame(&mut app, &ctx, size, dpi, std::mem::take(&mut pending));
+                collect_textures(&out, &mut textures, &mut nearest);
+                if step > 2 {
+                    let target = if !clicked_heading {
+                        "Document palette"
+                    } else if !clicked_spatial {
+                        if modal { "Spatial board" } else { "Spatial" }
+                    } else {
+                        ""
+                    };
+                    if !target.is_empty()
+                        && let Some(pos) = out.shapes.iter().find_map(|shape| match &shape.shape {
+                            egui::Shape::Text(text) if text.galley.text() == target => {
+                                Some(text.visual_bounding_rect().center())
+                            }
+                            _ => None,
+                        })
+                    {
+                        pending = click(pos);
+                        if !clicked_heading {
+                            clicked_heading = true;
+                        } else {
+                            clicked_spatial = true;
+                        }
+                    }
+                }
+                if step == 15 {
+                    assert!(clicked_spatial, "spatial control must be reachable");
+                    if modal {
+                        let close = ctx
+                            .data(|d| {
+                                d.get_temp::<Rect>(egui::Id::new((
+                                    "dialog-close",
+                                    "Palette editor",
+                                )))
+                            })
+                            .unwrap();
+                        assert!(Rect::from_min_size(Pos2::ZERO, size).contains_rect(close));
+                    }
+                    if let Some(directory) = &directory {
+                        let meshes = ctx.tessellate(std::mem::take(&mut out.shapes), dpi);
+                        let pixels = rasterize(&meshes, &textures, &nearest, size, dpi);
+                        image::save_buffer(
+                            directory.join(format!(
+                                "palette-{}-{}x{}-{dpi}.png",
+                                if modal { "editor" } else { "painting" },
+                                size.x,
+                                size.y
+                            )),
+                            &pixels,
+                            (size.x * dpi) as u32,
+                            (size.y * dpi) as u32,
+                            image::ColorType::Rgba8,
+                        )
+                        .unwrap();
+                    }
+                }
+                out.textures_delta.clear();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+}

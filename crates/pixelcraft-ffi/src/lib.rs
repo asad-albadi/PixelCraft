@@ -195,6 +195,20 @@ impl Registry {
                     .into_iter()
                     .flatten()
                     .collect::<Vec<_>>();
+                if b == 1 {
+                    let metadata = serde_json::to_vec(&json!({
+                        "palette": shown.palette_for(session.editor.frame),
+                        "cells": (0..shown.palette.len()).map(|i| shown.palette_cell(i)).collect::<Vec<_>>()
+                    })).map_err(|e| e.to_string())?;
+                    let mut bytes = Vec::with_capacity(16 + metadata.len() + rgba.len());
+                    bytes.extend_from_slice(b"PCP1");
+                    bytes.extend_from_slice(&(metadata.len() as u32).to_le_bytes());
+                    bytes.extend_from_slice(&(shown.width as u32).to_le_bytes());
+                    bytes.extend_from_slice(&(shown.height as u32).to_le_bytes());
+                    bytes.extend_from_slice(&metadata);
+                    bytes.extend_from_slice(&rgba);
+                    return Ok((bytes, 7));
+                }
                 return Ok((serde_json::to_vec(&json!({"palette":shown.palette_for(session.editor.frame),"cells":(0..shown.palette.len()).map(|i|shown.palette_cell(i)).collect::<Vec<_>>(),"rgba":rgba})).map_err(|e|e.to_string())?,6));
             }
             18 => {
@@ -624,6 +638,32 @@ pub extern "C" fn pc_stroke(h: u64, phase: u32, buffer: u64, color: u32, size: u
 #[cfg(test)]
 mod quota_tests {
     use super::*;
+    #[test]
+    fn binary_palette_preview_is_bounded_and_does_not_commit() {
+        let mut r = Registry::default();
+        let (state, _) = r.request(0, 0, 256, 256, 0).unwrap();
+        let h = serde_json::from_slice::<Value>(&state).unwrap()["session"]
+            .as_u64()
+            .unwrap();
+        let original = r.sessions[&h].editor.doc.clone();
+        let input = r.buffer(br#"{"revision":1,"commands":[{"op":"palette-adjust","slots":[1],"space":"rgb","delta":[10,0,0]}]}"#.to_vec(), 4);
+        let (bytes, kind) = r.request(h, 32, 0, 1, input).unwrap();
+        assert_eq!(kind, 7);
+        assert_eq!(&bytes[..4], b"PCP1");
+        let metadata_len = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+        assert_eq!(u32::from_le_bytes(bytes[8..12].try_into().unwrap()), 256);
+        assert_eq!(u32::from_le_bytes(bytes[12..16].try_into().unwrap()), 256);
+        assert_eq!(bytes.len(), 16 + metadata_len + 256 * 256 * 4);
+        let metadata: Value = serde_json::from_slice(&bytes[16..16 + metadata_len]).unwrap();
+        assert!(metadata.get("rgba").is_none());
+        assert!(metadata["palette"].is_array());
+        assert!(metadata["cells"].is_array());
+        assert_eq!(r.sessions[&h].editor.doc, original);
+        assert_eq!(r.sessions[&h].revision, 1);
+        assert!(r.sessions[&h].editor.undo.is_empty());
+        // Legacy clients retain their original JSON response unless they opt in.
+        assert_eq!(r.request(h, 32, 0, 0, input).unwrap().1, 6);
+    }
     #[test]
     fn failed_finish_restores_artwork_history_and_accepts_a_fresh_stroke() {
         let mut session = MobileSession {

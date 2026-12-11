@@ -1,6 +1,175 @@
 use pixelcraft::model::*;
 
 #[test]
+fn palette_unused_slot_does_not_expand_sparse_indexed_frames() {
+    use std::sync::Arc;
+    let mut d = Document::new(4000, 4000);
+    d.import_palette(vec![CLEAR, [200, 0, 0, 255], [0, 0, 200, 255]])
+        .unwrap();
+    d.color_mode = ColorMode::Indexed;
+    for _ in 0..8 {
+        d.add_frame(0, false);
+    }
+    let indices = Arc::new(vec![0; 16_000_000]);
+    for meta in &mut d.layers[0].cel_meta {
+        meta.indices = Some(Arc::clone(&indices));
+    }
+    d.frame_palettes = (0..9)
+        .map(|f| vec![CLEAR, [200, 0, 0, 255], [0, f, 200, 255]])
+        .collect();
+    d.validate().unwrap();
+    let before = d.stored_pixels();
+    d.adjust_palette_entries(&[1], PaletteAdjustment::Rgb { delta: [1, 0, 0] }, false)
+        .unwrap();
+    assert_eq!(d.stored_pixels(), before);
+    assert!(
+        d.layers[0]
+            .cels
+            .iter()
+            .all(|cel| cel.allocation_pixels() == 0)
+    );
+    assert!(d.frame_palettes.iter().all(|p| p[1] == [201, 0, 0, 255]));
+}
+
+#[test]
+fn palette_sparse_authored_clear_cache_materializes_only_touched_blocks() {
+    use std::sync::Arc;
+    let mut d = Document::new(4000, 4000);
+    d.import_palette(vec![CLEAR, [200, 0, 0, 255], [0, 0, 200, 255]])
+        .unwrap();
+    d.color_mode = ColorMode::Indexed;
+    for _ in 0..8 {
+        d.add_frame(0, false);
+    }
+    let mut indices = vec![0; 16_000_000];
+    indices[123] = 1;
+    let indices = Arc::new(indices);
+    for meta in &mut d.layers[0].cel_meta {
+        meta.indices = Some(Arc::clone(&indices));
+    }
+    d.frame_palettes = (0..9)
+        .map(|f| vec![CLEAR, [200, 0, 0, 255], [0, f, 200, 255]])
+        .collect();
+    d.validate().unwrap();
+    d.adjust_palette_entries(&[1], PaletteAdjustment::Rgb { delta: [1, 0, 0] }, false)
+        .unwrap();
+    for cel in &d.layers[0].cels {
+        assert_eq!(cel[123], [201, 0, 0, 255]);
+        assert_eq!(cel[124], CLEAR);
+        assert!(cel.allocation_pixels() < 100);
+    }
+}
+
+#[test]
+fn palette_sparse_index_planning_can_cancel_without_mutation() {
+    use std::{cell::Cell, sync::Arc};
+    let mut d = Document::new(1024, 1024);
+    d.import_palette(vec![CLEAR, [200, 0, 0, 255]]).unwrap();
+    d.color_mode = ColorMode::Indexed;
+    d.layers[0].cel_meta[0].indices = Some(Arc::new(vec![1; 1024 * 1024]));
+    let before = d.clone();
+    for threshold in [20, 300, 600] {
+        let calls = Cell::new(0);
+        let error = d
+            .adjust_palette_entries_until(
+                &[1],
+                PaletteAdjustment::Rgb { delta: [1, 0, 0] },
+                false,
+                || {
+                    calls.set(calls.get() + 1);
+                    calls.get() > threshold
+                },
+            )
+            .unwrap_err();
+        assert!(error.contains("cancelled"), "{error}");
+        assert_eq!(d, before);
+    }
+}
+
+#[test]
+fn palette_linked_dense_caches_ignore_unrelated_frame_palette_variants() {
+    use std::sync::Arc;
+    let mut d = Document::new(4000, 4000);
+    d.import_palette(vec![CLEAR, [200, 0, 0, 255], [0, 0, 200, 255]])
+        .unwrap();
+    d.color_mode = ColorMode::Indexed;
+    for _ in 0..8 {
+        d.add_frame(0, false);
+    }
+    let indices = Arc::new(vec![1; 16_000_000]);
+    let raster = Pixels::Dense(Arc::new(vec![[200, 0, 0, 255]; 16_000_000]));
+    let layer = &mut d.layers[0];
+    for (cel, meta) in layer.cels.iter_mut().zip(&mut layer.cel_meta) {
+        *cel = raster.clone();
+        meta.indices = Some(Arc::clone(&indices));
+    }
+    d.frame_palettes = (0..9)
+        .map(|f| vec![CLEAR, [200, 0, 0, 255], [0, f, 200, 255]])
+        .collect();
+    d.validate().unwrap();
+    d.adjust_palette_entries(&[1], PaletteAdjustment::Rgb { delta: [1, 0, 0] }, false)
+        .unwrap();
+    assert!(
+        d.layers[0]
+            .cels
+            .iter()
+            .all(|cel| cel[123] == [201, 0, 0, 255])
+    );
+    assert!(d.stored_pixels() < 21_000_000);
+}
+
+#[test]
+fn palette_sparse_tile_edit_does_not_scan_implicit_clear_canvas() {
+    use std::cell::Cell;
+    let red = [200, 0, 0, 255];
+    let mut d = Document::new(1, 1);
+    d.import_palette(vec![CLEAR, red]).unwrap();
+    d.color_mode = ColorMode::Indexed;
+    let mut pixels = Pixels::empty(1024 * 1024);
+    pixels.set(123, red);
+    d.tilesets.push(Tileset {
+        editor_id: Default::default(),
+        name: "Sparse".into(),
+        width: 1024,
+        height: 1024,
+        tiles: vec![pixels.into()],
+    });
+    d.validate().unwrap();
+    let calls = Cell::new(0);
+    d.adjust_palette_entries_until(
+        &[1],
+        PaletteAdjustment::Rgb { delta: [1, 0, 0] },
+        false,
+        || {
+            calls.set(calls.get() + 1);
+            calls.get() > 100
+        },
+    )
+    .unwrap();
+    assert_eq!(d.tilesets[0].tiles[0][123], [201, 0, 0, 255]);
+    assert_eq!(d.tilesets[0].tiles[0][124], CLEAR);
+}
+
+#[test]
+fn palette_short_frame_palettes_keep_legacy_color_fallback_variants_separate() {
+    use std::sync::Arc;
+    let red = [200, 0, 0, 255];
+    let blue = [0, 0, 200, 255];
+    let mut d = Document::new(1, 1);
+    d.import_palette(vec![CLEAR, red, blue]).unwrap();
+    d.color_mode = ColorMode::Indexed;
+    d.layers[0].cels[0].set(0, red);
+    d.layers[0].cel_meta[0].indices = Some(Arc::new(vec![2]));
+    d.add_frame(0, true);
+    d.frame_palettes = vec![vec![CLEAR, red], vec![CLEAR, blue]];
+    d.validate().unwrap();
+    d.adjust_palette_entries(&[1], PaletteAdjustment::Rgb { delta: [1, 0, 0] }, false)
+        .unwrap();
+    assert_eq!(d.layers[0].cels[0][0], [201, 0, 0, 255]);
+    assert_eq!(d.layers[0].cels[1][0], red);
+}
+
+#[test]
 fn palette_rgb_adjustment_clamps_and_preserves_alpha() {
     let mut d = Document::new(2, 1);
     d.import_palette(vec![CLEAR, [250, 10, 20, 127]]).unwrap();

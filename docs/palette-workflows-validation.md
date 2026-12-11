@@ -1,5 +1,8 @@
 # Palette workflows validation — issue #31
 
+For the subsequent Windows review/fix run, see [2026-12-11 results](palette-review-windows-2026-12-11.md).
+The platform exclusions below describe the original December1 validation, not that later run.
+
 Validated on 2026-12-01 on branch `feature/palette-batch-editing-spatial-organizer`.
 
 ## Automated checks

@@ -288,9 +288,27 @@ impl PixelCraft {
         let mut apply = false;
         let mut cancel = false;
         let close = fluent::modal_dialog_sized(ctx, "Palette editor", 560., |ui| {
+            ui.horizontal(|ui| {
+                if let Some(texture) = &e.texture {
+                    ui.add(egui::Image::new(texture).fit_to_exact_size(texture.size_vec2() * (88. / texture.size_vec2().max_elem())).texture_options(egui::TextureOptions::NEAREST));
+                } else {
+                    ui.allocate_ui(Vec2::splat(88.), |ui| { ui.centered_and_justified(|ui| { ui.label("Updating preview…"); }); });
+                }
+                ui.vertical(|ui| {
+                    ui.strong("Artwork preview • current frame");
+                    ui.label(match e.source.color_mode {
+                        ColorMode::Indexed => "Indexed: selected entries update artwork across all frames.",
+                        ColorMode::Rgba if e.recolor => "RGBA: selected entries and exact matching pixels update across all frames.",
+                        ColorMode::Rgba => "RGBA: selected palette entries only; enable recoloring to update artwork.",
+                        ColorMode::Grayscale => "Grayscale: selected palette entries only.",
+                    });
+                    ui.small("Apply saves changes. Cancel keeps the original artwork and layout.");
+                });
+            });
+            ui.separator();
             egui::ScrollArea::vertical()
-                .max_height((ctx.content_rect().height() - 230.).max(100.))
-                .min_scrolled_height((ctx.content_rect().height() - 230.).clamp(100., 470.))
+                .max_height((ctx.content_rect().height() - 330.).max(100.))
+                .min_scrolled_height((ctx.content_rect().height() - 330.).clamp(100., 470.))
                 .show(ui, |ui| {
                     ui.add_enabled_ui(e.rollback.is_none(), |ui| {
                         ui.label("Select colors to edit together • applies across all frames");
@@ -440,8 +458,7 @@ impl PixelCraft {
                                 )
                                 .changed();
                         }
-                        if e.selected.len() == 2 {
-                            let [a, b] = [e.selected[0], e.selected[1]];
+                        ui.add_enabled_ui(e.selected.len() == 2, |ui| {
                             ui.horizontal_wrapped(|ui| {
                                 for (preserve, label) in [
                                     (true, "Swap positions • keep artwork"),
@@ -451,6 +468,7 @@ impl PixelCraft {
                                         continue;
                                     }
                                     if ui.button(label).clicked() {
+                                        let [a, b] = [e.selected[0], e.selected[1]];
                                         match e.swap_entries(a, b, preserve) {
                                             Ok(()) => changed = true,
                                             Err(error) => e.error = Some(error),
@@ -458,10 +476,14 @@ impl PixelCraft {
                                     }
                                 }
                             });
+                        });
+                        if e.selected.len() != 2 {
+                            ui.small("Select exactly two swatches to swap positions or colors.");
                         }
                         if e.board {
                             ui.separator();
-                            ui.label(format!("Anchor: color {} • move to empty cell", e.anchor));
+                            ui.strong(format!("Active anchor: swatch {}", e.anchor + 1));
+                            ui.small("Moving and arranging use this anchor; color adjustments use all selected swatches.");
                             ui.horizontal(|ui| {
                                 ui.add(
                                     egui::DragValue::new(&mut e.cell[0])
@@ -473,14 +495,14 @@ impl PixelCraft {
                                         .range(-256..=256)
                                         .prefix("R "),
                                 );
-                                if ui.button("Move selected color").clicked() {
+                                if ui.button("Move anchor").clicked() {
                                     match e.working.move_palette_cell(e.anchor, e.cell) {
                                         Ok(()) => changed = true,
                                         Err(error) => e.error = Some(error),
                                     }
                                 }
                             });
-                            if ui.button("Arrange around selected color…").clicked() {
+                            if ui.button("Arrange around anchor…").clicked() {
                                 e.confirm_arrange = true;
                             }
                             if e.confirm_arrange {
@@ -676,8 +698,10 @@ fn palette_board(ui: &mut egui::Ui, e: &mut PaletteEditor, frame: usize) -> bool
                     e.cell = cells[i];
                     changed = true;
                 }
-                if r.is_pointer_button_down_on() && e.drag_origin.is_none() {
-                    e.drag_origin = r.interact_pointer_pos().map(|p| (i, p));
+                if r.drag_started() {
+                    e.drag_origin = ui
+                        .input(|input| input.pointer.press_origin())
+                        .map(|p| (i, p));
                 }
                 let mut cell = cells[i];
                 if r.drag_stopped() {
@@ -718,6 +742,9 @@ fn palette_board(ui: &mut egui::Ui, e: &mut PaletteEditor, frame: usize) -> bool
                 }
             }
         });
+    if ui.input(|input| input.pointer.any_released()) {
+        e.drag_origin = None;
+    }
     changed
 }
 
@@ -770,6 +797,49 @@ mod preview_tests {
 mod selection_tests {
     use super::*;
     #[test]
+    fn prepared_palette_preview_is_visible_inside_the_dialog() {
+        let ctx = egui::Context::default();
+        let mut app = PixelCraft::with_context(&ctx, None);
+        app.open_palette_editor();
+        let texture = ctx.load_texture(
+            "visible-preview-test",
+            egui::ColorImage::filled([8, 8], Color32::RED),
+            egui::TextureOptions::NEAREST,
+        );
+        let id = texture.id();
+        let e = app.palette_editor.as_mut().unwrap();
+        e.texture = Some(texture);
+        e.prepared = Some(e.source.clone());
+        e.dirty = false;
+        let mut last = None;
+        for _ in 0..3 {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(700., 650.))),
+                    ..Default::default()
+                },
+                |ui| app.palette_editor_dialog(ui.ctx()),
+            );
+            out.textures_delta.clear();
+            last = Some(out);
+        }
+        let out = last.unwrap();
+        let shapes = ctx.tessellate(out.shapes, out.pixels_per_point);
+        assert!(
+            shapes.iter().any(|shape| match &shape.primitive {
+                egui::epaint::Primitive::Mesh(mesh) =>
+                    mesh.texture_id == id
+                        && mesh
+                            .vertices
+                            .iter()
+                            .all(|v| shape.clip_rect.contains(v.pos)),
+                _ => false,
+            }),
+            "prepared artwork must be visible in the palette dialog itself"
+        );
+    }
+
+    #[test]
     fn palette_layout_only_apply_keeps_free_picked_foreground() {
         let ctx = egui::Context::default();
         let mut app = PixelCraft::with_context(&ctx, None);
@@ -783,5 +853,85 @@ mod selection_tests {
             .unwrap();
         app.apply_palette_editor().unwrap();
         assert_eq!(app.fg, [13, 17, 19, 255]);
+    }
+}
+#[cfg(test)]
+mod board_interaction_tests {
+    use super::*;
+    fn render(
+        ctx: &egui::Context,
+        e: &mut PaletteEditor,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900., 500.))),
+            events,
+            ..Default::default()
+        };
+        {
+            let mut out = ctx.run_ui(input, |ui| {
+                palette_board(ui, e, 0);
+            });
+            out.textures_delta.clear();
+            out
+        }
+    }
+    fn button(pos: Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        }
+    }
+    #[test]
+    fn click_a_then_drag_b_to_empty_cell() {
+        let ctx = egui::Context::default();
+        let mut app = PixelCraft::with_context(&ctx, None);
+        app.open_palette_editor();
+        let mut e = app.palette_editor.take().unwrap();
+        render(&ctx, &mut e, vec![]);
+        let out = render(&ctx, &mut e, vec![]);
+        let centers = out
+            .shapes
+            .iter()
+            .filter_map(|p| {
+                if let egui::Shape::Path(p) = &p.shape {
+                    if p.points.len() == 6 {
+                        Some(p.points.iter().fold(Vec2::ZERO, |a, p| a + p.to_vec2()) / 6.)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>();
+        assert!(centers.len() >= 2);
+        let a = centers[0].to_pos2();
+        let b = centers[1].to_pos2();
+        let target = b + Vec2::new(7. * 1.73205 * 18., 0.);
+        render(
+            &ctx,
+            &mut e,
+            vec![egui::Event::PointerMoved(a), button(a, true)],
+        );
+        render(&ctx, &mut e, vec![button(a, false)]);
+        assert!(
+            e.drag_origin.is_none(),
+            "selection must not retain a drag origin"
+        );
+        render(
+            &ctx,
+            &mut e,
+            vec![egui::Event::PointerMoved(b), button(b, true)],
+        );
+        render(&ctx, &mut e, vec![egui::Event::PointerMoved(target)]);
+        render(&ctx, &mut e, vec![button(target, false)]);
+        assert_eq!(
+            e.working.palette_cell(1),
+            [8, 0],
+            "first drag after selecting another swatch must move B"
+        );
     }
 }

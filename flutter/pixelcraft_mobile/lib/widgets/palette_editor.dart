@@ -18,16 +18,20 @@ class PaletteEditorDialog extends StatefulWidget {
   State<PaletteEditorDialog> createState() => _PaletteEditorState();
 }
 
-class _PaletteEditorState extends State<PaletteEditorDialog>
-    with WidgetsBindingObserver {
+class _PaletteEditorState extends State<PaletteEditorDialog> {
   late final int _revision;
   late List<List<int>> _colors, _cells;
   late final List<List<int>> _initialColors, _initialCells;
   ModalRoute<dynamic>? _route;
   bool _closing = false, _waiting = false, _validDraft = true;
-  final _selected = <int>{0};
+  final _selected = <int>{};
   final _operations = <Map<String, dynamic>>[];
   final _rgb = [0.0, 0.0, 0.0], _hsl = [0.0, 0.0, 0.0];
+  final _offsetInputs = List.generate(
+    6,
+    (_) => TextEditingController(text: '0'),
+  );
+  final _invalidInputs = <int>{};
   bool _useHsl = false,
       _recolor = false,
       _board = false,
@@ -40,7 +44,6 @@ class _PaletteEditorState extends State<PaletteEditorDialog>
   @override
   void initState() {
     super.initState();
-    WidgetsBinding.instance.addObserver(this);
     _revision = (editor.state['revision'] as int?) ?? 0;
     _colors = [
       for (final p in editor.state['palette'] as List? ?? [])
@@ -49,6 +52,11 @@ class _PaletteEditorState extends State<PaletteEditorDialog>
     final slotCount =
         (editor.state['palette_slot_count'] as int?) ?? _colors.length;
     _colors = _colors.take(slotCount).toList();
+    final active = _colors.indexWhere(
+      (p) => Color.fromARGB(p[3], p[0], p[1], p[2]).toARGB32() == editor.color,
+    );
+    _anchor = active < 0 ? 0 : active;
+    if (_colors.isNotEmpty) _selected.add(_anchor);
     _cells = [
       for (var i = 0; i < slotCount; i++) [i % 8, i ~/ 8],
     ];
@@ -87,13 +95,10 @@ class _PaletteEditorState extends State<PaletteEditorDialog>
   }
 
   @override
-  void didChangeMetrics() {
-    if (!_applying) _invalidate();
-  }
-
-  @override
   void dispose() {
-    WidgetsBinding.instance.removeObserver(this);
+    for (final input in _offsetInputs) {
+      input.dispose();
+    }
     editor.removeListener(_editorChanged);
     _generation++;
     _timer?.cancel();
@@ -278,7 +283,8 @@ class _PaletteEditorState extends State<PaletteEditorDialog>
           ? TooltipTriggerMode.manual
           : TooltipTriggerMode.longPress,
       child: Semantics(
-        label: '${_name(i)}, palette color $i',
+        label:
+            '${_name(i)}, palette color $i${i == _anchor ? ', active swatch and arrangement anchor' : ''}',
         selected: selected,
         button: true,
         child: InkWell(
@@ -309,9 +315,9 @@ class _PaletteEditorState extends State<PaletteEditorDialog>
                 width: selected ? 3 : 1,
               ),
             ),
-            child: selected
+            child: i == _anchor || selected
                 ? Icon(
-                    Icons.check,
+                    i == _anchor ? Icons.my_location : Icons.check,
                     color: _color(i).computeLuminance() > .5
                         ? Colors.black
                         : Colors.white,
@@ -370,10 +376,87 @@ class _PaletteEditorState extends State<PaletteEditorDialog>
       );
     },
   );
+
+  Widget _offsetControl(int i) {
+    final hsl = _useHsl;
+    final input = (hsl ? 3 : 0) + i;
+    final values = hsl ? _hsl : _rgb;
+    final limit = hsl ? (i == 0 ? 360.0 : 100.0) : 255.0;
+    final label = (hsl
+        ? ['Hue °', 'Saturation %', 'Lightness %']
+        : ['Red', 'Green', 'Blue'])[i];
+    return Padding(
+      padding: const EdgeInsets.only(top: 12),
+      child: Row(
+        children: [
+          Expanded(
+            child: Slider(
+              value: values[i],
+              min: -limit,
+              max: limit,
+              divisions: hsl ? (limit * 20).round() : 510,
+              label: '${values[i]}',
+              semanticFormatterCallback: (value) => '$label offset $value',
+              onChanged: _applying
+                  ? null
+                  : (value) {
+                      setState(() {
+                        values[i] = value;
+                        _invalidInputs.remove(input);
+                        _offsetInputs[input].text = hsl
+                            ? value.toStringAsFixed(1)
+                            : value.round().toString();
+                      });
+                      _schedule();
+                    },
+            ),
+          ),
+          SizedBox(
+            width: 112,
+            child: TextField(
+              key: ValueKey('palette-offset-${hsl ? 'hsl' : 'rgb'}-$i'),
+              controller: _offsetInputs[input],
+              enabled: !_applying,
+              keyboardType: TextInputType.numberWithOptions(
+                signed: true,
+                decimal: hsl,
+              ),
+              decoration: InputDecoration(
+                labelText: label,
+                border: const OutlineInputBorder(),
+                isDense: true,
+                errorText: _invalidInputs.contains(input)
+                    ? '±${limit.toInt()}${hsl ? '' : ' integer'}'
+                    : null,
+              ),
+              onChanged: (text) {
+                final value = hsl
+                    ? double.tryParse(text)
+                    : int.tryParse(text)?.toDouble();
+                final valid =
+                    value != null && value.isFinite && value.abs() <= limit;
+                setState(() {
+                  if (valid) {
+                    _invalidInputs.remove(input);
+                    values[i] = value;
+                  } else {
+                    _invalidInputs.add(input);
+                  }
+                });
+                if (valid) _schedule();
+              },
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final height = MediaQuery.sizeOf(context).height;
-    final enabled = !_applying && !_previewing && !_waiting;
+    final enabled =
+        !_applying && !_previewing && !_waiting && _invalidInputs.isEmpty;
     return Dialog(
       insetPadding: const EdgeInsets.all(16),
       child: ConstrainedBox(
@@ -407,10 +490,11 @@ class _PaletteEditorState extends State<PaletteEditorDialog>
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
                     const Text(
-                      'Select colors to edit together. Applies across all frames.',
+                      'Select colors to edit together. The target marks the active swatch used for arranging and moving. Applies across all frames.',
                     ),
                     const SizedBox(height: 12),
                     SegmentedButton<bool>(
+                      showSelectedIcon: false,
                       segments: const [
                         ButtonSegment(value: false, label: Text('Swatches')),
                         ButtonSegment(
@@ -442,8 +526,7 @@ class _PaletteEditorState extends State<PaletteEditorDialog>
                       ),
                     Row(
                       children: [
-                        Text('${_selected.length} selected'),
-                        const Spacer(),
+                        Expanded(child: Text('${_selected.length} selected')),
                         TextButton(
                           onPressed: _applying
                               ? null
@@ -481,28 +564,23 @@ class _PaletteEditorState extends State<PaletteEditorDialog>
                               _schedule();
                             },
                     ),
-                    for (var i = 0; i < 3; i++)
-                      Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            '${(_useHsl ? ['Hue °', 'Saturation %', 'Lightness %'] : ['Red', 'Green', 'Blue'])[i]}: ${(_useHsl ? _hsl : _rgb)[i].round()}',
-                          ),
-                          Slider(
-                            value: (_useHsl ? _hsl : _rgb)[i],
-                            min: _useHsl ? (i == 0 ? -360 : -100) : -255,
-                            max: _useHsl ? (i == 0 ? 360 : 100) : 255,
-                            onChanged: _applying
-                                ? null
-                                : (v) {
-                                    setState(
-                                      () => (_useHsl ? _hsl : _rgb)[i] = v,
-                                    );
-                                    _schedule();
-                                  },
-                          ),
-                        ],
-                      ),
+                    for (var i = 0; i < 3; i++) _offsetControl(i),
+                    TextButton(
+                      onPressed: _applying
+                          ? null
+                          : () {
+                              setState(() {
+                                _rgb.fillRange(0, 3, 0);
+                                _hsl.fillRange(0, 3, 0);
+                                _invalidInputs.clear();
+                                for (final input in _offsetInputs) {
+                                  input.text = '0';
+                                }
+                              });
+                              _schedule();
+                            },
+                      child: const Text('Reset adjustments'),
+                    ),
                     if (editor.state['mode'] == 'Rgba')
                       CheckboxListTile(
                         contentPadding: EdgeInsets.zero,
@@ -518,34 +596,34 @@ class _PaletteEditorState extends State<PaletteEditorDialog>
                                 _schedule();
                               },
                       ),
-                    if (_selected.length == 2)
-                      Wrap(
-                        spacing: 8,
-                        children: [
-                          for (final preserve
-                              in editor.state['mode'] == 'Grayscale'
-                                  ? [true]
-                                  : [true, false])
-                            OutlinedButton(
-                              onPressed: enabled
-                                  ? () {
-                                      final s = _selected.toList()..sort();
-                                      _addOperation({
-                                        'op': 'palette-swap',
-                                        'first': s[0],
-                                        'second': s[1],
-                                        'preserve_artwork': preserve,
-                                      });
-                                    }
-                                  : null,
-                              child: Text(
-                                preserve
-                                    ? 'Swap positions · keep artwork'
-                                    : 'Swap colors · recolor artwork',
-                              ),
+                    const Text('Select exactly two colors to swap.'),
+                    Wrap(
+                      spacing: 8,
+                      children: [
+                        for (final preserve
+                            in editor.state['mode'] == 'Grayscale'
+                                ? [true]
+                                : [true, false])
+                          OutlinedButton(
+                            onPressed: enabled && _selected.length == 2
+                                ? () {
+                                    final s = _selected.toList()..sort();
+                                    _addOperation({
+                                      'op': 'palette-swap',
+                                      'first': s[0],
+                                      'second': s[1],
+                                      'preserve_artwork': preserve,
+                                    });
+                                  }
+                                : null,
+                            child: Text(
+                              preserve
+                                  ? 'Swap positions · keep artwork'
+                                  : 'Swap colors · recolor artwork',
                             ),
-                        ],
-                      ),
+                          ),
+                      ],
+                    ),
                     if (_board) ...[
                       const Text(
                         'Long-press a color to move it. Drag empty space to pan; pinch to zoom.',
@@ -560,8 +638,8 @@ class _PaletteEditorState extends State<PaletteEditorDialog>
                             ('↓', 0, 1),
                           ])
                             IconButton(
-                              tooltip: 'Move selected color ${entry.$1}',
-                              onPressed: enabled
+                              tooltip: 'Move active swatch ${entry.$1}',
+                              onPressed: enabled && _colors.isNotEmpty
                                   ? () => _move(_anchor, [
                                       _cells[_anchor][0] + entry.$2,
                                       _cells[_anchor][1] + entry.$3,
@@ -572,14 +650,14 @@ class _PaletteEditorState extends State<PaletteEditorDialog>
                         ],
                       ),
                       OutlinedButton(
-                        onPressed: enabled
+                        onPressed: enabled && _colors.isNotEmpty
                             ? () async {
                                 final replace = await showDialog<bool>(
                                   context: context,
                                   builder: (context) => AlertDialog(
                                     title: const Text('Replace arrangement?'),
                                     content: const Text(
-                                      'Place similar colors around the selected color using OKLab distance. This replaces manual positions.',
+                                      'Place similar colors around the active swatch using OKLab distance. This replaces manual positions.',
                                     ),
                                     actions: [
                                       TextButton(
@@ -605,17 +683,9 @@ class _PaletteEditorState extends State<PaletteEditorDialog>
                                 }
                               }
                             : null,
-                        child: const Text('Arrange around selected color…'),
+                        child: const Text('Arrange around active swatch…'),
                       ),
                     ],
-                    if (editor.image != null)
-                      SizedBox(
-                        height: 100,
-                        child: RawImage(
-                          image: editor.image,
-                          filterQuality: FilterQuality.none,
-                        ),
-                      ),
                     if (_previewing) const LinearProgressIndicator(),
                     if (_error != null)
                       Text(
@@ -628,6 +698,25 @@ class _PaletteEditorState extends State<PaletteEditorDialog>
                 ),
               ),
             ),
+            if (editor.image != null)
+              SizedBox(
+                key: const ValueKey('palette-artwork-preview'),
+                height: height < 500 ? 56 : 88,
+                child: Row(
+                  children: [
+                    const Padding(
+                      padding: EdgeInsets.all(12),
+                      child: Text('Preview'),
+                    ),
+                    Expanded(
+                      child: RawImage(
+                        image: editor.image,
+                        filterQuality: FilterQuality.none,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
             const Divider(height: 1),
             Padding(
               padding: const EdgeInsets.all(12),
