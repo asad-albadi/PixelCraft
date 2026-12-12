@@ -84,6 +84,22 @@ Future<PaletteFixture> openEditor(
 }
 
 void main() {
+  testWidgets('an old Apply callback cannot bypass a pending preview', (
+    tester,
+  ) async {
+    final editor = await openEditor(tester);
+    final apply = tester
+        .widget<FilledButton>(find.widgetWithText(FilledButton, 'Apply'))
+        .onPressed!;
+    tester.widget<Slider>(find.byType(Slider).first).onChanged!(42);
+    apply();
+    await tester.pump();
+    expect(
+      editor.commits,
+      isEmpty,
+      reason: 'Apply must recheck its guard before sending commands',
+    );
+  });
   setUpAll(() async {
     if (Platform.environment['PALETTE_UI_FONT'] case final String font) {
       final loader = FontLoader('Roboto');

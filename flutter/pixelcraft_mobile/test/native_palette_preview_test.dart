@@ -54,6 +54,10 @@ void main() {
         expect(bytes.sublist(0, 4), [color[0] + adjustment, ...color.skip(1)]);
         expect((preview['state'] as Map)['revision'], revision);
         expect((preview['palettePreview'] as Map)['cells'], isA<List>());
+        expect(
+          (preview['palettePreview'] as Map)['slot_map'],
+          List.generate(palette.length, (i) => i),
+        );
       }
       final committed = await editor.send('request');
       final bytes = (committed['rgba'] as TransferableTypedData)
@@ -61,6 +65,29 @@ void main() {
           .asUint8List();
       expect(bytes.sublist(0, 4), color);
       expect((committed['state'] as Map)['revision'], revision);
+      final applied = await editor.send(
+        'request',
+        op: 17,
+        input: Uint8List.fromList(
+          utf8.encode(
+            jsonEncode({
+              'revision': revision,
+              'commands': [
+                {
+                  'op': 'palette-swap',
+                  'first': 1,
+                  'second': 2,
+                  'preserve_artwork': true,
+                },
+              ],
+            }),
+          ),
+        ),
+      );
+      final mapping = List.generate(palette.length, (i) => i);
+      mapping[1] = 2;
+      mapping[2] = 1;
+      expect(applied['paletteSlotMap'], mapping);
     },
     skip: library.isEmpty
         ? 'Set PIXELCRAFT_NATIVE_LIBRARY to the built DLL'

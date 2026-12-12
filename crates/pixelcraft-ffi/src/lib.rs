@@ -187,9 +187,16 @@ impl Registry {
                 ));
             }
             20 => selection::apply(session, &input)?,
-            17 => commands::apply(session, &input)?,
+            17 => {
+                if let Some(slot_map) = commands::apply(session, &input)? {
+                    let mut state = session.state(h);
+                    state["palette_slot_map"] = json!(slot_map);
+                    return Ok((serde_json::to_vec(&state).map_err(|e| e.to_string())?, 1));
+                }
+            }
             32 => {
-                let shown = commands::preview(session, &input)?;
+                let preview = commands::preview(session, &input)?;
+                let shown = &preview.document;
                 let rgba = shown
                     .composite(session.editor.frame)
                     .into_iter()
@@ -198,7 +205,8 @@ impl Registry {
                 if b == 1 {
                     let metadata = serde_json::to_vec(&json!({
                         "palette": shown.palette_for(session.editor.frame),
-                        "cells": (0..shown.palette.len()).map(|i| shown.palette_cell(i)).collect::<Vec<_>>()
+                        "cells": (0..shown.palette.len()).map(|i| shown.palette_cell(i)).collect::<Vec<_>>(),
+                        "slot_map": preview.slot_map
                     })).map_err(|e| e.to_string())?;
                     let mut bytes = Vec::with_capacity(16 + metadata.len() + rgba.len());
                     bytes.extend_from_slice(b"PCP1");
@@ -209,7 +217,7 @@ impl Registry {
                     bytes.extend_from_slice(&rgba);
                     return Ok((bytes, 7));
                 }
-                return Ok((serde_json::to_vec(&json!({"palette":shown.palette_for(session.editor.frame),"cells":(0..shown.palette.len()).map(|i|shown.palette_cell(i)).collect::<Vec<_>>(),"rgba":rgba})).map_err(|e|e.to_string())?,6));
+                return Ok((serde_json::to_vec(&json!({"palette":shown.palette_for(session.editor.frame),"cells":(0..shown.palette.len()).map(|i|shown.palette_cell(i)).collect::<Vec<_>>(),"slot_map":preview.slot_map,"rgba":rgba})).map_err(|e|e.to_string())?,6));
             }
             18 => {
                 use pixelcraft_core::model::BrushShape;
@@ -397,14 +405,37 @@ fn check_document(doc: &Document) -> Result<(), String> {
     doc.validate()?;
     Ok(())
 }
+fn check_update(doc: &Document, deadline: Option<std::time::Instant>) -> Result<(), String> {
+    check_document(doc)?;
+    encode_mobile(doc)?;
+    check_deadline(deadline)
+}
+
+fn check_deadline(deadline: Option<std::time::Instant>) -> Result<(), String> {
+    if deadline.is_some_and(|limit| std::time::Instant::now() >= limit) {
+        return Err("Editing action expired without applying changes".into());
+    }
+    Ok(())
+}
+
 impl MobileSession {
     fn commit(&mut self, doc: Document, label: &'static str) -> Result<(), String> {
-        check_document(&doc)?;
-        encode_mobile(&doc)?;
+        self.commit_with_deadline(doc, label, None)
+    }
+
+    fn commit_with_deadline(
+        &mut self,
+        doc: Document,
+        label: &'static str,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<(), String> {
+        check_update(&doc, deadline)?;
         if doc == self.editor.doc {
+            check_deadline(deadline)?;
             return Ok(());
         }
         let revision = self.next_revision()?;
+        check_deadline(deadline)?;
         self.editor.redo.clear();
         self.editor.push_undo(self.editor.doc.clone(), label);
         self.editor.doc = doc;
@@ -638,6 +669,93 @@ pub extern "C" fn pc_stroke(h: u64, phase: u32, buffer: u64, color: u32, size: u
 #[cfg(test)]
 mod quota_tests {
     use super::*;
+    #[test]
+    fn expired_palette_commit_rejects_before_history_or_revision_change() {
+        let mut r = Registry::default();
+        let (state, _) = r.request(0, 0, 8, 8, 0).unwrap();
+        let h = serde_json::from_slice::<Value>(&state).unwrap()["session"]
+            .as_u64()
+            .unwrap();
+        let s = r.sessions.get_mut(&h).unwrap();
+        let original = s.editor.doc.clone();
+        let mut candidate = original.clone();
+        candidate.palette[1] = [12, 34, 56, 255];
+        let expired = std::time::Instant::now();
+        assert!(
+            s.commit_with_deadline(candidate, "Edit", Some(expired))
+                .unwrap_err()
+                .contains("expired")
+        );
+        assert_eq!(s.editor.doc, original);
+        assert!(s.editor.undo.is_empty());
+        assert!(s.editor.redo.is_empty());
+        assert_eq!(s.revision, 1);
+    }
+    #[test]
+    fn palette_draft_preview_and_apply_share_result_and_slot_mapping() {
+        use pixelcraft_core::model::{CLEAR, ColorMode};
+        let mut r = Registry::default();
+        let (state, _) = r.request(0, 0, 8, 8, 0).unwrap();
+        let h = serde_json::from_slice::<Value>(&state).unwrap()["session"]
+            .as_u64()
+            .unwrap();
+        let doc = &mut r.sessions.get_mut(&h).unwrap().editor.doc;
+        doc.import_palette(vec![CLEAR, [100, 20, 30, 255], [0, 0, 200, 255]])
+            .unwrap();
+        doc.set_color_mode(ColorMode::Indexed);
+        doc.set_pixel(0, 0, 0, [100, 20, 30, 255]);
+        let original = doc.clone();
+        let input = r.buffer(br#"{"revision":1,"commands":[{"op":"palette-swap","first":1,"second":2,"preserve_artwork":true},{"op":"palette-adjust","slots":[2],"space":"rgb","delta":[10,0,0]}]}"#.to_vec(),4);
+        let (bytes, kind) = r.request(h, 32, 0, 1, input).unwrap();
+        assert_eq!(kind, 7);
+        let length = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+        let metadata: Value = serde_json::from_slice(&bytes[16..16 + length]).unwrap();
+        assert_eq!(metadata["slot_map"], json!([0, 2, 1]));
+        assert_eq!(r.sessions[&h].editor.doc, original);
+        assert!(r.sessions[&h].editor.undo.is_empty());
+        let (state, kind) = r.request(h, 17, 0, 0, input).unwrap();
+        assert_eq!(kind, 1);
+        let state: Value = serde_json::from_slice(&state).unwrap();
+        assert_eq!(state["palette_slot_map"], metadata["slot_map"]);
+        assert_eq!(
+            r.sessions[&h]
+                .editor
+                .doc
+                .composite(0)
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>(),
+            bytes[16 + length..]
+        );
+        assert_eq!(r.sessions[&h].editor.undo.len(), 1);
+        let committed = r.sessions[&h].editor.doc.clone();
+        assert!(r.request(h, 32, 0, 1, input).is_err());
+        assert_eq!(r.sessions[&h].editor.doc, committed);
+        r.request(h, 3, 0, 0, 0).unwrap();
+        assert_eq!(r.sessions[&h].editor.doc, original);
+    }
+
+    #[test]
+    fn direct_palette_preview_keeps_mobile_preflight_limits() {
+        let mut r = Registry::default();
+        let (state, _) = r.request(0, 0, 256, 256, 0).unwrap();
+        let h = serde_json::from_slice::<Value>(&state).unwrap()["session"]
+            .as_u64()
+            .unwrap();
+        let doc = &mut r.sessions.get_mut(&h).unwrap().editor.doc;
+        for _ in 1..32 {
+            doc.add_layer();
+        }
+        doc.add_frame(0, false);
+        let original = doc.clone();
+        let input=r.buffer(br#"{"revision":1,"commands":[{"op":"palette-adjust","slots":[1],"space":"rgb","delta":[1,0,0]}]}"#.to_vec(),4);
+        for op in [32, 17] {
+            let error = r.request(h, op, 0, 1, input).unwrap_err();
+            assert!(error.contains("allocation budget"), "{error}");
+            assert_eq!(r.sessions[&h].editor.doc, original);
+            assert!(r.sessions[&h].editor.undo.is_empty());
+        }
+    }
     #[test]
     fn binary_palette_preview_is_bounded_and_does_not_commit() {
         let mut r = Registry::default();

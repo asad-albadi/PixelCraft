@@ -142,34 +142,48 @@ class _PaletteEditorState extends State<PaletteEditorDialog> {
         _schedule();
         return;
       }
-      setState(() => _previewing = true);
-      final commands = _commands();
-      Map<String, dynamic>? result;
+      await _requestPreview(generation, _commands());
+    });
+  }
+
+  Future<void> _requestPreview(
+    int generation,
+    List<Map<String, dynamic>> commands, {
+    Map<String, dynamic>? operation,
+  }) async {
+    setState(() => _previewing = true);
+    Map<String, dynamic>? result;
+    if (commands.isEmpty) {
+      await editor.restorePalettePreview();
+    } else {
+      result = await editor.previewPalette(
+        commands,
+        revision: _revision,
+        accept: () =>
+            mounted && generation == _generation && !_applying && !_closing,
+      );
+    }
+    if (!mounted) return;
+    setState(() {
+      _previewing = false;
+      if (generation != _generation) return;
+      _waiting = false;
       if (commands.isEmpty) {
-        await editor.restorePalettePreview();
+        _validDraft = true;
+        _colors = _initialColors.map((p) => List<int>.from(p)).toList();
+        _cells = _initialCells.map((p) => List<int>.from(p)).toList();
+        _error = null;
+      } else if (result != null) {
+        if (operation != null) _operations.add(operation);
+        _validDraft = true;
+        _acceptPreview(result);
+        _error = null;
       } else {
-        result = await editor.previewPalette(
-          commands,
-          revision: _revision,
-          accept: () =>
-              mounted && generation == _generation && !_applying && !_closing,
-        );
+        // A proposal never entered the accepted request. Keep its valid preview;
+        // ordinary adjustment failures instead disable Apply until corrected.
+        if (operation == null) _validDraft = false;
+        _error = editor.error ?? 'Could not preview this operation.';
       }
-      if (!mounted) return;
-      setState(() {
-        _previewing = false;
-        if (generation == _generation) {
-          _waiting = false;
-          _validDraft = commands.isEmpty || result != null;
-          _error = commands.isEmpty ? null : editor.error;
-          if (commands.isEmpty) {
-            _colors = _initialColors.map((p) => List<int>.from(p)).toList();
-            _cells = _initialCells.map((p) => List<int>.from(p)).toList();
-          } else if (result != null) {
-            _acceptPreview(result);
-          }
-        }
-      });
     });
   }
 
@@ -183,48 +197,12 @@ class _PaletteEditorState extends State<PaletteEditorDialog> {
     }
     _timer?.cancel();
     final generation = ++_generation;
-    setState(() => _previewing = true);
     final commands = [
       ..._operations,
       operation,
       ..._commands().skip(_operations.length),
     ];
-    final result = await editor.previewPalette(
-      commands,
-      revision: _revision,
-      accept: () => mounted && generation == _generation && !_closing,
-    );
-    final failure = editor.error;
-    Map<String, dynamic>? restored;
-    if (result == null && mounted && generation == _generation) {
-      final previous = _commands();
-      if (previous.isEmpty) {
-        await editor.restorePalettePreview();
-      } else {
-        restored = await editor.previewPalette(
-          previous,
-          revision: _revision,
-          accept: () => mounted && generation == _generation && !_closing,
-        );
-      }
-    }
-    if (!mounted) return;
-    setState(() {
-      _previewing = false;
-      if (generation == _generation) {
-        if (result != null) {
-          _operations.add(operation);
-          _validDraft = true;
-          _acceptPreview(result);
-          _error = null;
-        } else {
-          if (restored != null) {
-            _acceptPreview(restored);
-          }
-          _error = failure ?? 'Could not preview this operation.';
-        }
-      }
-    });
+    await _requestPreview(generation, commands, operation: operation);
   }
 
   void _move(int slot, List<int> cell) {
@@ -243,7 +221,16 @@ class _PaletteEditorState extends State<PaletteEditorDialog> {
     _addOperation({'op': 'palette-layout', 'cells': cells});
   }
 
+  bool get _canApply =>
+      !_closing &&
+      !_applying &&
+      !_previewing &&
+      !_waiting &&
+      _invalidInputs.isEmpty &&
+      _validDraft;
+
   Future<void> _apply() async {
+    if (!_canApply) return;
     if (_commands().isEmpty) {
       Navigator.pop(context);
       return;
@@ -729,7 +716,7 @@ class _PaletteEditorState extends State<PaletteEditorDialog> {
                   ),
                   const SizedBox(width: 8),
                   FilledButton(
-                    onPressed: enabled && _validDraft ? _apply : null,
+                    onPressed: _canApply ? _apply : null,
                     child: Text(_applying ? 'Applying…' : 'Apply'),
                   ),
                 ],

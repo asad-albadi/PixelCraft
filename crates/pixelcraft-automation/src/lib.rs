@@ -3,6 +3,7 @@ use crate::{atlas::*, model::*, productivity::*, workflows::SheetOptions};
 pub use pixelcraft_core::*;
 mod automation_paint;
 mod batch;
+pub mod palette_draft;
 pub use pixelcraft_core::formats::encode_editor_sequence;
 pub use pixelcraft_core::storage::{
     EditorOutputPlan, PreparedExport, write_editor_file, write_editor_file_authorized,
@@ -263,7 +264,7 @@ pub fn apply_command_batch_until(
 ) -> Result<Document, String> {
     verify_document_target(d, v)?;
     let commands = v["commands"].as_array().ok_or("Expected commands array")?;
-    if commands.len() > 1024 {
+    if commands.len() > palette_draft::MAX_COMMANDS {
         return Err("Too many commands".into());
     }
     let mut out = d.clone();
@@ -271,6 +272,14 @@ pub fn apply_command_batch_until(
     for c in commands {
         if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
             return Err("Live request expired; no changes applied".into());
+        }
+        let op = c["op"].as_str().ok_or("Missing command op")?;
+        if let Some(command) = palette_draft::PaletteCommand::from_name(op) {
+            command.apply(&mut out, c, &|| {
+                deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline)
+            })?;
+            out.validate()?;
+            continue;
         }
         let layer = || resolve_layer(&out, c);
         let frame = || {
@@ -283,68 +292,7 @@ pub fn apply_command_batch_until(
             }
             Ok(frame)
         };
-        match c["op"].as_str().ok_or("Missing command op")? {
-            "palette-adjust" => {
-                let slots = c["slots"]
-                    .as_array()
-                    .filter(|v| !v.is_empty() && v.len() <= 256)
-                    .ok_or("Select 1–256 palette entries")?;
-                let slots = slots
-                    .iter()
-                    .map(|v| {
-                        v.as_u64()
-                            .and_then(|v| usize::try_from(v).ok())
-                            .ok_or("Invalid palette slot")
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
-                let adjustment = match c["space"].as_str().ok_or("Choose rgb or hsl")? {
-                    "rgb" => PaletteAdjustment::Rgb {
-                        delta: serde_json::from_value(c["delta"].clone())
-                            .map_err(|_| "Expected three RGB offsets")?,
-                    },
-                    "hsl" => {
-                        let delta: [f32; 3] = serde_json::from_value(c["delta"].clone())
-                            .map_err(|_| "Expected three HSL offsets")?;
-                        PaletteAdjustment::Hsl {
-                            hue_degrees: delta[0],
-                            saturation: delta[1],
-                            lightness: delta[2],
-                        }
-                    }
-                    _ => return Err("Choose rgb or hsl".into()),
-                };
-                let recolor = c
-                    .get("recolor")
-                    .map(|v| v.as_bool().ok_or("Invalid recolor option"))
-                    .transpose()?
-                    .unwrap_or(false);
-                out.adjust_palette_entries_until(&slots, adjustment, recolor, || {
-                    deadline.is_some_and(|d| std::time::Instant::now() >= d)
-                })?;
-            }
-            "palette-swap" => {
-                let preserve = c
-                    .get("preserve_artwork")
-                    .map(|v| v.as_bool().ok_or("Invalid preserve-artwork option"))
-                    .transpose()?
-                    .unwrap_or(true);
-                out.swap_palette_entries_until(
-                    number(c, "first")?,
-                    number(c, "second")?,
-                    preserve,
-                    || deadline.is_some_and(|d| std::time::Instant::now() >= d),
-                )?;
-            }
-            "palette-layout" => {
-                let cells = c["cells"]
-                    .as_array()
-                    .filter(|v| v.len() <= out.palette.len() && v.len() <= 256)
-                    .ok_or("Invalid palette layout size")?;
-                out.palette_layout = serde_json::from_value(Value::Array(cells.clone()))
-                    .map_err(|_| "Invalid palette cells")?;
-                out.validate()?;
-            }
-            "palette-arrange" => out.arrange_palette_around(number(c, "anchor")?)?,
+        match op {
             "convert-rgb" => {
                 let tile_frame = if c.get("frame").is_some() || c.get("cel_id").is_some() {
                     frame()?

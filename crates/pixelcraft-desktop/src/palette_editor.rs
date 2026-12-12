@@ -1,33 +1,45 @@
 //! Palette workflow UI. Previews never enter committed document/Undo state.
 use super::*;
+use pixelcraft_automation::palette_draft::{PaletteDraft, PalettePreview};
+use serde_json::{Value, json};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
     mpsc,
 };
 
-type PaletteSwap = (usize, usize, bool);
-struct PaletteRollback {
-    working: Document,
-    swaps: Vec<PaletteSwap>,
-    slot_map: Vec<usize>,
+enum PaletteProposal {
+    Swap(usize, usize, bool),
+    Move(usize, [i16; 2]),
+    Arrange(usize),
 }
+
+struct PaletteWorker {
+    request: PaletteDraft,
+    result: mpsc::Receiver<Result<(PalettePreview, egui::ColorImage), String>>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl Drop for PaletteWorker {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
+}
+
 pub(super) struct PaletteEditor {
-    source: Document,
+    source: Arc<Document>,
     generation: u64,
     pub(super) rgb: [i16; 3],
     hsl: [f32; 3],
     use_hsl: bool,
     recolor: bool,
     selected: Vec<usize>,
-    working: Document,
-    prepared: Option<Document>,
+    // Structural edits are replayed before the one live adjustment from the controls.
+    accepted: PaletteDraft,
+    pending: Option<PaletteDraft>,
+    preview: Option<PalettePreview>,
     texture: Option<egui::TextureHandle>,
-    worker: Option<mpsc::Receiver<Result<(Document, egui::ColorImage), String>>>,
-    cancelled: Arc<AtomicBool>,
-    slot_map: Vec<usize>,
-    swaps: Vec<PaletteSwap>,
-    rollback: Option<PaletteRollback>,
+    worker: Option<PaletteWorker>,
     notice: Option<String>,
     dirty: bool,
     error: Option<String>,
@@ -37,99 +49,181 @@ pub(super) struct PaletteEditor {
     confirm_arrange: bool,
     drag_origin: Option<(usize, Pos2)>,
 }
-impl Drop for PaletteEditor {
-    fn drop(&mut self) {
-        self.cancelled.store(true, Ordering::Relaxed);
-    }
-}
+
 impl PaletteEditor {
-    fn swap_entries(&mut self, a: usize, b: usize, preserve: bool) -> Result<(), String> {
-        if self.swaps.len() >= 32 {
-            return Err("Apply these swaps before adding more".into());
+    fn view(&self) -> &Document {
+        self.preview
+            .as_ref()
+            .map_or(self.source.as_ref(), |preview| &preview.document)
+    }
+
+    fn adjustment_command(&self) -> Option<Value> {
+        if self.selected.is_empty() {
+            return None;
         }
-        if a >= self.working.palette.len() || b >= self.working.palette.len() {
-            return Err("Invalid palette position".into());
-        }
-        if a == b {
-            return Ok(());
-        }
-        if self
-            .working
-            .frame_palettes
-            .iter()
-            .any(|p| a >= p.len() || b >= p.len())
-        {
-            return Err("A frame palette is missing the selected swatches".into());
-        }
-        if !preserve
-            && self.working.color_mode == ColorMode::Indexed
-            && [a, b].contains(&self.working.transparent_index)
-        {
-            return Err(
-                "The transparent entry can only be swapped while preserving artwork".into(),
-            );
-        }
-        if !preserve && self.working.color_mode == ColorMode::Grayscale {
-            return Err("Convert to RGB or indexed color before recoloring artwork".into());
-        }
-        self.rollback = Some(PaletteRollback {
-            working: self.working.clone(),
-            swaps: self.swaps.clone(),
-            slot_map: self.slot_map.clone(),
-        });
-        // Only mirror small palette metadata here. Raster work belongs to the cancellable worker.
-        if preserve {
-            self.working.palette_layout = (0..self.working.palette.len())
-                .map(|i| Some(self.working.palette_cell(i)))
-                .collect();
-            self.working.palette_layout.swap(a, b);
-            self.working
-                .palette_names
-                .resize(self.working.palette.len(), String::new());
-            self.working.palette_names.swap(a, b);
-            if self.working.transparent_index == a {
-                self.working.transparent_index = b;
-            } else if self.working.transparent_index == b {
-                self.working.transparent_index = a;
+        let (space, delta) = if self.use_hsl {
+            (
+                "hsl",
+                json!([self.hsl[0], self.hsl[1] / 100., self.hsl[2] / 100.]),
+            )
+        } else {
+            ("rgb", json!(self.rgb))
+        };
+        Some(json!({
+            "op": "palette-adjust",
+            "slots": self.selected,
+            "space": space,
+            "delta": delta,
+            "recolor": self.recolor,
+        }))
+    }
+
+    fn structural_draft(&self) -> &PaletteDraft {
+        self.pending.as_ref().unwrap_or(&self.accepted)
+    }
+
+    fn matches_request(&self, request: &PaletteDraft) -> bool {
+        request
+            .commands()
+            .strip_prefix(self.structural_draft().commands())
+            .is_some_and(|suffix| suffix == self.adjustment_command().as_slice())
+    }
+
+    fn current_preview(&self) -> Option<&PalettePreview> {
+        self.preview.as_ref().filter(|preview| {
+            !self.dirty
+                && self.worker.is_none()
+                && self.pending.is_none()
+                && self.matches_request(&preview.draft)
+        })
+    }
+
+    fn propose(&mut self, proposal: PaletteProposal) -> Result<(), String> {
+        let preview = self
+            .current_preview()
+            .ok_or("Wait for the current palette preview")?;
+        let command = match proposal {
+            PaletteProposal::Swap(first, second, preserve_artwork) => json!({
+                "op": "palette-swap",
+                "first": first,
+                "second": second,
+                "preserve_artwork": preserve_artwork,
+            }),
+            PaletteProposal::Move(slot, cell) => {
+                let doc = &preview.document;
+                let mut cells = (0..doc.palette.len())
+                    .map(|i| doc.palette_cell(i))
+                    .collect::<Vec<_>>();
+                cells[slot] = cell;
+                json!({"op": "palette-layout", "cells": cells})
             }
-            for slot in &mut self.slot_map {
-                if *slot == a {
-                    *slot = b;
-                } else if *slot == b {
-                    *slot = a;
-                }
-            }
-        }
-        self.working.palette.swap(a, b);
-        for p in &mut self.working.frame_palettes {
-            p.swap(a, b);
-        }
-        self.swaps.push((a, b, preserve));
+            PaletteProposal::Arrange(anchor) => json!({"op": "palette-arrange", "anchor": anchor}),
+        };
+        // A move supplies the complete layout, so it supersedes only the preceding layout.
+        let draft = if command["op"] == "palette-layout"
+            && let Some((last, prefix)) = self.accepted.commands().split_last()
+            && last["op"] == "palette-layout"
+        {
+            let mut commands = prefix.to_vec();
+            commands.push(command);
+            PaletteDraft::new(&commands)?
+        } else {
+            self.accepted.with_command(command)?
+        };
+        self.pending = Some(draft);
+        self.notice = None;
+        self.dirty = true;
         Ok(())
     }
-    fn edited(&self) -> Result<Document, String> {
-        let mut next = self.source.clone();
-        for &(a, b, preserve) in &self.swaps {
-            next.swap_palette_entries_until(a, b, preserve, || {
-                self.cancelled.load(Ordering::Relaxed)
-            })?;
+
+    fn controls_changed(&mut self) {
+        if let Some(worker) = &self.worker {
+            worker.cancelled.store(true, Ordering::Relaxed);
         }
-        next.palette_layout = self.working.palette_layout.clone();
-        if !self.selected.is_empty() {
-            let adjustment = if self.use_hsl {
-                PaletteAdjustment::Hsl {
-                    hue_degrees: self.hsl[0],
-                    saturation: self.hsl[1] / 100.,
-                    lightness: self.hsl[2] / 100.,
+        self.dirty = true;
+    }
+
+    fn preview_failed(&mut self, error: String) {
+        if self.pending.take().is_some() {
+            self.notice = Some(error);
+        } else {
+            self.error = Some(error);
+        }
+    }
+
+    fn poll_preview(&mut self, ctx: &egui::Context) {
+        let Some(worker) = &self.worker else {
+            return;
+        };
+        let result = match worker.result.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Disconnected) => Err("Palette preview worker stopped".into()),
+            Err(mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(Duration::from_millis(30));
+                return;
+            }
+        };
+        let worker = self.worker.take().unwrap();
+        if self.dirty || !self.matches_request(&worker.request) {
+            self.dirty = true;
+            return;
+        }
+        match result {
+            Ok((preview, image)) if preview.draft == worker.request => {
+                if let Some(proposal) = self.pending.take() {
+                    self.accepted = proposal;
+                    self.cell = preview.document.palette_cell(self.anchor);
                 }
-            } else {
-                PaletteAdjustment::Rgb { delta: self.rgb }
-            };
-            next.adjust_palette_entries_until(&self.selected, adjustment, self.recolor, || {
-                self.cancelled.load(Ordering::Relaxed)
-            })?;
+                self.texture = Some(ctx.load_texture(
+                    "palette-batch-preview",
+                    image,
+                    egui::TextureOptions::NEAREST,
+                ));
+                self.preview = Some(preview);
+                self.error = None;
+            }
+            Ok(_) => self.dirty = true,
+            Err(error) => self.preview_failed(error),
         }
-        Ok(next)
+    }
+
+    fn start_preview(&mut self, ctx: &egui::Context, frame: usize, display: Arc<Vec<u8>>) {
+        self.dirty = false;
+        self.error = None;
+        let structural = self.structural_draft();
+        let request = if let Some(adjustment) = self.adjustment_command() {
+            match structural.with_command(adjustment) {
+                Ok(draft) => draft,
+                Err(error) => {
+                    self.preview_failed(error);
+                    return;
+                }
+            }
+        } else {
+            structural.clone()
+        };
+        let (tx, rx) = mpsc::channel();
+        let max_side = ctx.input(|i| i.max_texture_side);
+        let source = Arc::clone(&self.source);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let worker_cancelled = Arc::clone(&cancelled);
+        let worker_request = request.clone();
+        std::thread::spawn(move || {
+            let stopped = || worker_cancelled.load(Ordering::Relaxed);
+            let result = worker_request
+                .preview_until(&source, &stopped)
+                .and_then(|preview| {
+                    bounded_palette_image(&preview.document, frame, max_side, &display, stopped)
+                        .map(|image| (preview, image))
+                });
+            let _ = tx.send(result);
+        });
+        self.worker = Some(PaletteWorker {
+            request,
+            result: rx,
+            cancelled,
+        });
+        ctx.request_repaint();
     }
 }
 impl PixelCraft {
@@ -142,21 +236,18 @@ impl PixelCraft {
             self.picked_swatches().to_vec()
         };
         self.palette_editor = Some(PaletteEditor {
-            source: self.session.doc.clone(),
-            working: self.session.doc.clone(),
+            source: Arc::new(self.session.doc.clone()),
             generation: self.power.bridge_generation,
             rgb: [0; 3],
             hsl: [0.; 3],
             use_hsl: false,
             recolor: false,
             selected,
-            prepared: None,
+            accepted: PaletteDraft::default(),
+            pending: None,
+            preview: None,
             texture: None,
             worker: None,
-            cancelled: Arc::new(AtomicBool::new(false)),
-            slot_map: (0..self.session.doc.palette.len()).collect(),
-            swaps: Vec::new(),
-            rollback: None,
             notice: None,
             dirty: true,
             error: None,
@@ -172,14 +263,20 @@ impl PixelCraft {
             .palette_editor
             .take()
             .ok_or("Palette editor is closed")?;
-        if editor.generation != self.power.bridge_generation || editor.source != self.session.doc {
+        if editor.generation != self.power.bridge_generation
+            || editor.source.as_ref() != &self.session.doc
+        {
             return Err("Sprite changed; reopen the palette editor".into());
         }
-        let next = editor
-            .prepared
-            .clone()
-            .map(Ok)
-            .unwrap_or_else(|| editor.edited())?;
+        if editor.current_preview().is_none() {
+            self.palette_editor = Some(editor);
+            return Err("Wait for the current palette preview".into());
+        }
+        let PalettePreview {
+            document: next,
+            slot_map,
+            ..
+        } = editor.preview.unwrap();
         if next != self.session.doc {
             let frame = self.session.frame;
             let primary_tracked =
@@ -189,14 +286,13 @@ impl PixelCraft {
                 .is_some_and(|slot| editor.source.palette_for(frame).get(slot) == Some(&self.bg));
             self.remember_action("Edit palette");
             self.session.doc = next;
-            self.palette_index = editor
-                .slot_map
+            self.palette_index = slot_map
                 .get(self.palette_index)
                 .copied()
                 .unwrap_or(self.palette_index);
             self.secondary_palette_index = self
                 .secondary_palette_index
-                .map(|slot| editor.slot_map.get(slot).copied().unwrap_or(slot));
+                .map(|slot| slot_map.get(slot).copied().unwrap_or(slot));
             if primary_tracked {
                 self.fg = self
                     .session
@@ -223,7 +319,7 @@ impl PixelCraft {
         self.palette_editor
             .as_ref()
             .filter(|e| {
-                e.generation == self.power.bridge_generation && !e.dirty && e.worker.is_none()
+                e.generation == self.power.bridge_generation && e.current_preview().is_some()
             })
             .and_then(|e| e.texture.as_ref())
     }
@@ -237,54 +333,9 @@ impl PixelCraft {
             self.status = "Palette preview cancelled because the sprite changed".into();
             return;
         }
-        if let Some(worker) = &e.worker {
-            match worker.try_recv() {
-                Ok(result) => {
-                    e.worker = None;
-                    if !e.dirty {
-                        match result {
-                            Ok((doc, image)) => {
-                                e.rollback = None;
-                                e.texture = Some(ctx.load_texture(
-                                    "palette-batch-preview",
-                                    image,
-                                    egui::TextureOptions::NEAREST,
-                                ));
-                                e.prepared = Some(doc);
-                                e.error = None;
-                            }
-                            Err(error) => {
-                                if let Some(PaletteRollback {
-                                    working,
-                                    swaps,
-                                    slot_map,
-                                }) = e.rollback.take()
-                                {
-                                    e.working = working;
-                                    e.swaps = swaps;
-                                    e.slot_map = slot_map;
-                                    e.notice = Some(error);
-                                    e.dirty = true;
-                                    e.error = None;
-                                } else {
-                                    e.error = Some(error);
-                                }
-                                e.prepared = None;
-                                e.texture = None;
-                            }
-                        }
-                    }
-                }
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    e.worker = None;
-                    e.error = Some("Palette preview worker stopped".into());
-                }
-                Err(mpsc::TryRecvError::Empty) => {
-                    ctx.request_repaint_after(Duration::from_millis(30));
-                }
-            }
-        }
+        e.poll_preview(ctx);
         let mut changed = false;
+        let mut proposal = None;
         let mut apply = false;
         let mut cancel = false;
         let close = fluent::modal_dialog_sized(ctx, "Palette editor", 560., |ui| {
@@ -292,7 +343,11 @@ impl PixelCraft {
                 if let Some(texture) = &e.texture {
                     ui.add(egui::Image::new(texture).fit_to_exact_size(texture.size_vec2() * (88. / texture.size_vec2().max_elem())).texture_options(egui::TextureOptions::NEAREST));
                 } else {
-                    ui.allocate_ui(Vec2::splat(88.), |ui| { ui.centered_and_justified(|ui| { ui.label("Updating preview…"); }); });
+                    ui.allocate_ui(Vec2::splat(88.), |ui| {
+                        ui.centered_and_justified(|ui| {
+                            ui.label(if e.error.is_some() { "Preview unavailable" } else { "Updating preview…" });
+                        });
+                    });
                 }
                 ui.vertical(|ui| {
                     ui.strong("Artwork preview • current frame");
@@ -310,32 +365,24 @@ impl PixelCraft {
                 .max_height((ctx.content_rect().height() - 330.).max(100.))
                 .min_scrolled_height((ctx.content_rect().height() - 330.).clamp(100., 470.))
                 .show(ui, |ui| {
-                    ui.add_enabled_ui(e.rollback.is_none(), |ui| {
+                    ui.add_enabled_ui(e.pending.is_none(), |ui| {
                         ui.label("Select colors to edit together • applies across all frames");
                         ui.horizontal(|ui| {
-                            changed |= ui
-                                .selectable_value(&mut e.board, false, "Swatches")
-                                .changed();
-                            changed |= ui
-                                .selectable_value(&mut e.board, true, "Spatial board")
-                                .changed();
+                            ui.selectable_value(&mut e.board, false, "Swatches");
+                            ui.selectable_value(&mut e.board, true, "Spatial board");
                         });
                         if e.board {
-                            changed |= palette_board(ui, &mut e, self.session.frame);
+                            changed |= palette_board(ui, &mut e, self.session.frame, &mut proposal);
                         } else {
-                            let display = e
-                                .prepared
-                                .as_ref()
-                                .unwrap_or(&e.working)
-                                .palette_for(self.session.frame)
-                                .to_vec();
+                            let swatch_count = e.view().palette.len();
+                            let display = e.view().palette_for(self.session.frame).to_vec();
                             egui::ScrollArea::vertical()
                                 .id_salt("palette-edit-swatches")
                                 .max_height(180.)
                                 .show(ui, |ui| {
                                     ui.horizontal_wrapped(|ui| {
                                         for (slot, &p) in
-                                            display.iter().take(e.working.palette.len()).enumerate()
+                                            display.iter().take(swatch_count).enumerate()
                                         {
                                             let selected = e.selected.contains(&slot);
                                             let r = ui.add(
@@ -375,7 +422,7 @@ impl PixelCraft {
                                                 );
                                             }
                                             let name = e
-                                                .working
+                                                .view()
                                                 .palette_names
                                                 .get(slot)
                                                 .filter(|s| !s.is_empty())
@@ -401,7 +448,7 @@ impl PixelCraft {
                                                     e.selected.push(slot);
                                                 }
                                                 e.anchor = slot;
-                                                e.cell = e.working.palette_cell(slot);
+                                                e.cell = e.view().palette_cell(slot);
                                                 changed = true;
                                             }
                                         }
@@ -410,7 +457,7 @@ impl PixelCraft {
                         }
                         ui.horizontal(|ui| {
                             if ui.button("Select all").clicked() {
-                                e.selected = (0..e.working.palette.len()).collect();
+                                e.selected = (0..e.view().palette.len()).collect();
                                 changed = true;
                             }
                             if ui.button("Clear selection").clicked() {
@@ -458,7 +505,8 @@ impl PixelCraft {
                                 )
                                 .changed();
                         }
-                        ui.add_enabled_ui(e.selected.len() == 2, |ui| {
+                        let structural_ready = !changed && proposal.is_none() && e.current_preview().is_some();
+                        ui.add_enabled_ui(structural_ready && e.selected.len() == 2, |ui| {
                             ui.horizontal_wrapped(|ui| {
                                 for (preserve, label) in [
                                     (true, "Swap positions • keep artwork"),
@@ -469,10 +517,7 @@ impl PixelCraft {
                                     }
                                     if ui.button(label).clicked() {
                                         let [a, b] = [e.selected[0], e.selected[1]];
-                                        match e.swap_entries(a, b, preserve) {
-                                            Ok(()) => changed = true,
-                                            Err(error) => e.error = Some(error),
-                                        }
+                                        proposal = Some(PaletteProposal::Swap(a, b, preserve));
                                     }
                                 }
                             });
@@ -484,6 +529,7 @@ impl PixelCraft {
                             ui.separator();
                             ui.strong(format!("Active anchor: swatch {}", e.anchor + 1));
                             ui.small("Moving and arranging use this anchor; color adjustments use all selected swatches.");
+                            ui.add_enabled_ui(structural_ready && proposal.is_none(), |ui| {
                             ui.horizontal(|ui| {
                                 ui.add(
                                     egui::DragValue::new(&mut e.cell[0])
@@ -496,10 +542,7 @@ impl PixelCraft {
                                         .prefix("R "),
                                 );
                                 if ui.button("Move anchor").clicked() {
-                                    match e.working.move_palette_cell(e.anchor, e.cell) {
-                                        Ok(()) => changed = true,
-                                        Err(error) => e.error = Some(error),
-                                    }
+                                    proposal = Some(PaletteProposal::Move(e.anchor, e.cell));
                                 }
                             });
                             if ui.button("Arrange around anchor…").clicked() {
@@ -511,10 +554,7 @@ impl PixelCraft {
                             );
                                 ui.horizontal(|ui| {
                                     if ui.button("Replace arrangement").clicked() {
-                                        match e.working.arrange_palette_around(e.anchor) {
-                                            Ok(()) => changed = true,
-                                            Err(error) => e.error = Some(error),
-                                        }
+                                        proposal = Some(PaletteProposal::Arrange(e.anchor));
                                         e.confirm_arrange = false;
                                     }
                                     if ui.button("Keep manual layout").clicked() {
@@ -522,6 +562,7 @@ impl PixelCraft {
                                     }
                                 });
                             }
+                            });
                         }
                         if let Some(notice) = &e.notice {
                             ui.colored_label(ui.visuals().error_fg_color, notice);
@@ -539,13 +580,13 @@ impl PixelCraft {
             ui.horizontal_wrapped(|ui| {
                 apply = ui
                     .add_enabled(
-                        !changed && !e.dirty && e.worker.is_none() && e.prepared.is_some(),
+                        !changed && proposal.is_none() && e.current_preview().is_some(),
                         egui::Button::new("Apply"),
                     )
                     .clicked();
                 cancel = ui.button("Cancel").clicked();
                 if ui
-                    .add_enabled(e.rollback.is_none(), egui::Button::new("Reset adjustments"))
+                    .add_enabled(e.pending.is_none(), egui::Button::new("Reset adjustments"))
                     .clicked()
                 {
                     e.rgb = [0; 3];
@@ -559,54 +600,18 @@ impl PixelCraft {
             return;
         }
         if changed {
-            e.cancelled.store(true, Ordering::Relaxed);
-            e.dirty = true;
-            e.prepared = None;
-            e.texture = None;
+            e.controls_changed();
+        } else if let Some(proposal) = proposal
+            && let Err(error) = e.propose(proposal)
+        {
+            e.notice = Some(error);
         }
         if e.dirty && e.worker.is_none() {
-            e.cancelled = Arc::new(AtomicBool::new(false));
-            let draft = PaletteEditor {
-                source: e.source.clone(),
-                working: e.working.clone(),
-                generation: e.generation,
-                rgb: e.rgb,
-                hsl: e.hsl,
-                use_hsl: e.use_hsl,
-                recolor: e.recolor,
-                selected: e.selected.clone(),
-                prepared: None,
-                texture: None,
-                worker: None,
-                cancelled: Arc::clone(&e.cancelled),
-                slot_map: e.slot_map.clone(),
-                swaps: e.swaps.clone(),
-                rollback: None,
-                notice: None,
-                dirty: false,
-                error: None,
-                board: false,
-                anchor: 0,
-                cell: [0; 2],
-                confirm_arrange: false,
-                drag_origin: None,
-            };
-            let (tx, rx) = mpsc::channel();
-            let frame = self.session.frame;
-            let max_side = ctx.input(|i| i.max_texture_side).clamp(1, 1024);
-            let display = Arc::clone(&self.display_profile.bytes);
-            std::thread::spawn(move || {
-                let result = draft.edited().and_then(|doc| {
-                    bounded_palette_image(&doc, frame, max_side, &display, || {
-                        draft.cancelled.load(Ordering::Relaxed)
-                    })
-                    .map(|image| (doc, image))
-                });
-                let _ = tx.send(result);
-            });
-            e.worker = Some(rx);
-            e.dirty = false;
-            ctx.request_repaint();
+            e.start_preview(
+                ctx,
+                self.session.frame,
+                Arc::clone(&self.display_profile.bytes),
+            );
         }
         self.palette_editor = Some(e);
         if apply && let Err(error) = self.apply_palette_editor() {
@@ -615,11 +620,25 @@ impl PixelCraft {
     }
 }
 
-fn palette_board(ui: &mut egui::Ui, e: &mut PaletteEditor, frame: usize) -> bool {
+fn palette_board(
+    ui: &mut egui::Ui,
+    e: &mut PaletteEditor,
+    frame: usize,
+    proposal: &mut Option<PaletteProposal>,
+) -> bool {
     let mut changed = false;
-    let cells = (0..e.working.palette.len())
-        .map(|i| e.working.palette_cell(i))
+    let view = e.view();
+    let cells = (0..view.palette.len())
+        .map(|i| view.palette_cell(i))
         .collect::<Vec<_>>();
+    let frame_palette = view.palette_for(frame);
+    let colors = view
+        .palette
+        .iter()
+        .enumerate()
+        .map(|(i, &base)| frame_palette.get(i).copied().unwrap_or(base))
+        .collect::<Vec<_>>();
+    let can_move = e.current_preview().is_some();
     let centers = cells
         .iter()
         .map(|c| {
@@ -650,16 +669,13 @@ fn palette_board(ui: &mut egui::Ui, e: &mut PaletteEditor, frame: usize) -> bool
                 let r = ui.interact(
                     Rect::from_center_size(center, Vec2::splat(30.)),
                     ui.id().with(("cell", i)),
-                    Sense::click_and_drag(),
+                    if can_move {
+                        Sense::click_and_drag()
+                    } else {
+                        Sense::click()
+                    },
                 );
-                let p = e
-                    .prepared
-                    .as_ref()
-                    .unwrap_or(&e.working)
-                    .palette_for(frame)
-                    .get(i)
-                    .copied()
-                    .unwrap_or(e.working.palette[i]);
+                let p = colors[i];
                 let selected = e.selected.contains(&i);
                 let stroke = if selected || r.has_focus() {
                     Stroke::new(2., ui.visuals().selection.stroke.color)
@@ -715,7 +731,7 @@ fn palette_board(ui: &mut egui::Ui, e: &mut PaletteEditor, frame: usize) -> bool
                     let dq = (delta.x / (1.73205 * size) - f32::from(dr) / 2.).round() as i16;
                     cell = [cell[0].saturating_add(dq), cell[1].saturating_add(dr)];
                 }
-                if r.has_focus() {
+                if can_move && r.has_focus() {
                     ui.input(|input| {
                         for (key, d) in [
                             (egui::Key::ArrowLeft, [-1, 0]),
@@ -729,16 +745,8 @@ fn palette_board(ui: &mut egui::Ui, e: &mut PaletteEditor, frame: usize) -> bool
                         }
                     });
                 }
-                if cell != cells[i] {
-                    match e.working.move_palette_cell(i, cell) {
-                        Ok(()) => {
-                            if e.anchor == i {
-                                e.cell = cell;
-                            }
-                            changed = true;
-                        }
-                        Err(error) => e.error = Some(error),
-                    }
+                if can_move && cell != cells[i] {
+                    *proposal = Some(PaletteProposal::Move(i, cell));
                 }
             }
         });
@@ -794,23 +802,219 @@ mod preview_tests {
 }
 
 #[cfg(test)]
-mod selection_tests {
+pub(crate) mod selection_tests {
     use super::*;
+
+    pub(crate) fn draw_until(
+        ctx: &egui::Context,
+        app: &mut PixelCraft,
+        ready: impl Fn(&PaletteEditor) -> bool,
+    ) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(700., 650.))),
+                    ..Default::default()
+                },
+                |ui| app.palette_editor_dialog(ui.ctx()),
+            );
+            out.textures_delta.clear();
+            if ready(app.palette_editor.as_ref().unwrap()) {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "preview never settled"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    pub(crate) fn preview_ready(editor: &PaletteEditor) -> bool {
+        editor.texture.is_some() && editor.current_preview().is_some()
+    }
+
     #[test]
-    fn prepared_palette_preview_is_visible_inside_the_dialog() {
+    fn palette_apply_rejects_a_successful_preview_for_earlier_controls() {
+        let ctx = egui::Context::default();
+        let mut app = PixelCraft::with_context(&ctx, None);
+        let mut source = Document::new(1, 1);
+        source.import_palette(vec![[100, 20, 30, 255]]).unwrap();
+        app.open_document(source, None);
+        app.open_palette_editor();
+        draw_until(&ctx, &mut app, preview_ready);
+
+        app.palette_editor.as_mut().unwrap().rgb = [10, 0, 0];
+        assert!(
+            app.apply_palette_editor().is_err(),
+            "the old result is stale"
+        );
+        assert_eq!(app.session.doc.palette[0], [100, 20, 30, 255]);
+        assert!(app.undo.is_empty());
+        assert!(app.palette_editor.is_some());
+
+        app.palette_editor.as_mut().unwrap().controls_changed();
+        draw_until(&ctx, &mut app, preview_ready);
+        app.apply_palette_editor().unwrap();
+        assert_eq!(app.session.doc.palette[0], [110, 20, 30, 255]);
+        assert_eq!(app.undo.len(), 1);
+    }
+
+    #[test]
+    fn palette_worker_discards_results_for_earlier_controls() {
+        let ctx = egui::Context::default();
+        let mut app = PixelCraft::with_context(&ctx, None);
+        let mut source = Document::new(1, 1);
+        source.import_palette(vec![[100, 20, 30, 255]]).unwrap();
+        app.open_document(source, None);
+        app.open_palette_editor();
+
+        app.palette_editor.as_mut().unwrap().rgb = [5, 0, 0];
+        draw_until(&ctx, &mut app, |editor| editor.worker.is_some());
+        app.palette_editor.as_mut().unwrap().rgb = [22, 0, 0];
+        draw_until(&ctx, &mut app, preview_ready);
+        app.apply_palette_editor().unwrap();
+
+        assert_eq!(app.session.doc.palette[0], [122, 20, 30, 255]);
+    }
+
+    #[test]
+    fn rejected_palette_recolor_swap_keeps_last_evaluated_artwork() {
+        let ctx = egui::Context::default();
+        let mut app = PixelCraft::with_context(&ctx, None);
+        let red = [200, 10, 25, 255];
+        let blue = [10, 25, 200, 255];
+        let mut source = Document::new(1, 1);
+        source.import_palette(vec![red, red, blue]).unwrap();
+        source.set_pixel(0, 0, 0, red);
+        app.open_document(source.clone(), None);
+        app.open_palette_editor();
+        app.palette_editor.as_mut().unwrap().rgb = [10, 0, 0];
+        draw_until(&ctx, &mut app, preview_ready);
+        app.palette_editor
+            .as_mut()
+            .unwrap()
+            .propose(PaletteProposal::Move(1, [5, -2]))
+            .unwrap();
+        draw_until(&ctx, &mut app, preview_ready);
+        let texture = app.palette_edit_texture().unwrap().id();
+
+        let e = app.palette_editor.as_mut().unwrap();
+        e.propose(PaletteProposal::Swap(0, 2, false)).unwrap();
+        draw_until(&ctx, &mut app, |editor| editor.notice.is_some());
+        assert_eq!(
+            app.palette_edit_texture().map(egui::TextureHandle::id),
+            Some(texture)
+        );
+        assert_eq!(app.session.doc, source);
+        assert!(app.undo.is_empty());
+
+        app.apply_palette_editor().unwrap();
+        assert_eq!(app.session.doc.palette, [[210, 10, 25, 255], red, blue]);
+        assert_eq!(app.session.doc.palette_cell(1), [5, -2]);
+        assert_eq!(app.undo.len(), 1);
+    }
+
+    #[test]
+    fn palette_swap_apply_requires_its_preview_and_matches_batch() {
+        let ctx = egui::Context::default();
+        let mut app = PixelCraft::with_context(&ctx, None);
+        let red = [200, 10, 25, 255];
+        let blue = [10, 25, 200, 255];
+        let mut source = Document::new(2, 1);
+        source.import_palette(vec![red, blue, [0; 4]]).unwrap();
+        source.set_pixel(0, 0, 0, red);
+        source.set_pixel(0, 0, 1, blue);
+        source = source
+            .indexed_conversion(Some(vec![red, blue, [0; 4]]), 2, None)
+            .unwrap();
+        source.add_frame(0, true);
+        source.frame_palettes = vec![vec![red, blue, [0; 4]]];
+        let expected = pixelcraft_automation::apply_command_batch(
+            &source,
+            &serde_json::json!({
+                "commands": [{"op": "palette-swap", "first": 0, "second": 1}]
+            }),
+        )
+        .unwrap();
+        app.open_document(source.clone(), None);
+        app.palette_index = 0;
+        app.fg = red;
+        app.secondary_palette_index = Some(1);
+        app.bg = blue;
+        app.open_palette_editor();
+        draw_until(&ctx, &mut app, preview_ready);
+        let e = app.palette_editor.as_mut().unwrap();
+        e.propose(PaletteProposal::Swap(0, 1, true)).unwrap();
+        assert!(
+            app.apply_palette_editor().is_err(),
+            "swap preview is pending"
+        );
+        draw_until(&ctx, &mut app, preview_ready);
+
+        app.apply_palette_editor().unwrap();
+        assert_eq!(app.session.doc, expected);
+        assert_eq!(
+            (app.palette_index, app.secondary_palette_index),
+            (1, Some(0))
+        );
+        assert_eq!((app.fg, app.bg), (red, blue));
+        assert_eq!(app.undo.len(), 1);
+        app.undo();
+        assert_eq!(app.session.doc, source);
+    }
+
+    #[test]
+    fn adjacent_layout_moves_fit_the_draft_budget_without_crossing_a_swap() {
+        let ctx = egui::Context::default();
+        let mut app = PixelCraft::with_context(&ctx, None);
+        let mut source = Document::new(1, 1);
+        source
+            .import_palette(vec![[100, 20, 30, 255], [50, 60, 70, 255]])
+            .unwrap();
+        app.open_document(source, None);
+        app.open_palette_editor();
+        // Leave room for one layout on either side of the swap and the live adjustment.
+        let prefix = vec![json!({"op": "palette-swap", "first": 0, "second": 0}); 1020];
+        app.palette_editor.as_mut().unwrap().accepted = PaletteDraft::new(&prefix).unwrap();
+        draw_until(&ctx, &mut app, preview_ready);
+        for proposal in [
+            PaletteProposal::Move(0, [-1, -1]),
+            PaletteProposal::Move(0, [-2, -2]),
+            PaletteProposal::Swap(0, 1, true),
+            PaletteProposal::Move(1, [-3, -3]),
+            PaletteProposal::Move(1, [-4, -4]),
+        ] {
+            app.palette_editor
+                .as_mut()
+                .unwrap()
+                .propose(proposal)
+                .unwrap();
+            draw_until(&ctx, &mut app, preview_ready);
+        }
+        let e = app.palette_editor.as_ref().unwrap();
+        assert_eq!(e.view().palette_cell(1), [-4, -4]);
+        assert_eq!(
+            &e.accepted.commands()[prefix.len()..],
+            [
+                json!({"op": "palette-layout", "cells": [[-2, -2], [1, 0]]}),
+                json!({"op": "palette-swap", "first": 0, "second": 1, "preserve_artwork": true}),
+                json!({"op": "palette-layout", "cells": [[1, 0], [-4, -4]]}),
+            ]
+        );
+        app.apply_palette_editor().unwrap();
+        assert_eq!(app.session.doc.palette_cell(0), [1, 0]);
+        assert_eq!(app.session.doc.palette_cell(1), [-4, -4]);
+    }
+
+    #[test]
+    fn evaluated_palette_preview_is_visible_inside_the_dialog() {
         let ctx = egui::Context::default();
         let mut app = PixelCraft::with_context(&ctx, None);
         app.open_palette_editor();
-        let texture = ctx.load_texture(
-            "visible-preview-test",
-            egui::ColorImage::filled([8, 8], Color32::RED),
-            egui::TextureOptions::NEAREST,
-        );
-        let id = texture.id();
-        let e = app.palette_editor.as_mut().unwrap();
-        e.texture = Some(texture);
-        e.prepared = Some(e.source.clone());
-        e.dirty = false;
+        draw_until(&ctx, &mut app, preview_ready);
+        let id = app.palette_edit_texture().unwrap().id();
         let mut last = None;
         for _ in 0..3 {
             let mut out = ctx.run_ui(
@@ -835,7 +1039,7 @@ mod selection_tests {
                             .all(|v| shape.clip_rect.contains(v.pos)),
                 _ => false,
             }),
-            "prepared artwork must be visible in the palette dialog itself"
+            "evaluated artwork must be visible in the palette dialog itself"
         );
     }
 
@@ -845,18 +1049,21 @@ mod selection_tests {
         let mut app = PixelCraft::with_context(&ctx, None);
         app.fg = [13, 17, 19, 255];
         app.open_palette_editor();
+        draw_until(&ctx, &mut app, preview_ready);
         app.palette_editor
             .as_mut()
             .unwrap()
-            .working
-            .move_palette_cell(0, [-1, -1])
+            .propose(PaletteProposal::Move(0, [-1, -1]))
             .unwrap();
+        draw_until(&ctx, &mut app, preview_ready);
         app.apply_palette_editor().unwrap();
         assert_eq!(app.fg, [13, 17, 19, 255]);
+        assert_eq!(app.session.doc.palette_cell(0), [-1, -1]);
     }
 }
 #[cfg(test)]
 mod board_interaction_tests {
+    use super::selection_tests::{draw_until, preview_ready};
     use super::*;
     fn render(
         ctx: &egui::Context,
@@ -870,7 +1077,12 @@ mod board_interaction_tests {
         };
         {
             let mut out = ctx.run_ui(input, |ui| {
-                palette_board(ui, e, 0);
+                let mut proposal = None;
+                if palette_board(ui, e, 0, &mut proposal) {
+                    e.controls_changed();
+                } else if let Some(proposal) = proposal {
+                    e.propose(proposal).unwrap();
+                }
             });
             out.textures_delta.clear();
             out
@@ -887,8 +1099,11 @@ mod board_interaction_tests {
     #[test]
     fn click_a_then_drag_b_to_empty_cell() {
         let ctx = egui::Context::default();
-        let mut app = PixelCraft::with_context(&ctx, None);
+        // Modal frames and the standalone board must not share egui's hit-testing layers.
+        let dialog_ctx = egui::Context::default();
+        let mut app = PixelCraft::with_context(&dialog_ctx, None);
         app.open_palette_editor();
+        draw_until(&dialog_ctx, &mut app, preview_ready);
         let mut e = app.palette_editor.take().unwrap();
         render(&ctx, &mut e, vec![]);
         let out = render(&ctx, &mut e, vec![]);
@@ -921,6 +1136,9 @@ mod board_interaction_tests {
             e.drag_origin.is_none(),
             "selection must not retain a drag origin"
         );
+        app.palette_editor = Some(e);
+        draw_until(&dialog_ctx, &mut app, preview_ready);
+        let mut e = app.palette_editor.take().unwrap();
         render(
             &ctx,
             &mut e,
@@ -928,8 +1146,12 @@ mod board_interaction_tests {
         );
         render(&ctx, &mut e, vec![egui::Event::PointerMoved(target)]);
         render(&ctx, &mut e, vec![button(target, false)]);
+        assert!(e.pending.is_some(), "drag must propose a layout change");
+        app.palette_editor = Some(e);
+        draw_until(&dialog_ctx, &mut app, preview_ready);
+        app.apply_palette_editor().unwrap();
         assert_eq!(
-            e.working.palette_cell(1),
+            app.session.doc.palette_cell(1),
             [8, 0],
             "first drag after selecting another swatch must move B"
         );

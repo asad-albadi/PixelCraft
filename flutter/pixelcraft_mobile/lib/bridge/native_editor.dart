@@ -197,6 +197,9 @@ void _worker(List<Object> init) {
           final state =
               jsonDecode(utf8.decode(response.$2)) as Map<String, dynamic>;
           session = (state['session'] as num).toInt();
+          if (state.containsKey('palette_slot_map')) {
+            result['paletteSlotMap'] = state['palette_slot_map'];
+          }
         } else if (response.$1 == 7) {
           final preview = decodePalettePreview(response.$2);
           result['palettePreview'] = preview.metadata;
@@ -210,6 +213,7 @@ void _worker(List<Object> init) {
             result['palettePreview'] = {
               'palette': value['palette'],
               'cells': value['cells'],
+              if (value.containsKey('slot_map')) 'slot_map': value['slot_map'],
             };
             result['paletteRgba'] = TransferableTypedData.fromList([
               Uint8List.fromList(List<int>.from(value['rgba'] as List)),

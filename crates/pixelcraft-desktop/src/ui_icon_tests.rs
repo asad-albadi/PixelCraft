@@ -4782,6 +4782,8 @@ fn advanced_drawing_toolbar_opens_brushes_after_an_unrelated_workflow() {
 
 #[test]
 fn palette_editor_apply_is_one_undo_and_stale_preview_is_rejected() {
+    use crate::palette_editor::selection_tests::{draw_until, preview_ready};
+
     let ctx = egui::Context::default();
     let mut app = PixelCraft::with_context(&ctx, None);
     let mut doc = Document::new(1, 1);
@@ -4789,6 +4791,7 @@ fn palette_editor_apply_is_one_undo_and_stale_preview_is_rejected() {
     app.replace(doc, None);
     app.open_palette_editor();
     app.palette_editor.as_mut().unwrap().rgb = [10, 0, 0];
+    draw_until(&ctx, &mut app, preview_ready);
     app.apply_palette_editor().unwrap();
     assert_eq!(app.session.doc.palette[0], [110, 20, 30, 255]);
     app.undo();

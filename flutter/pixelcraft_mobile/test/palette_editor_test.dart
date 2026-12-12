@@ -205,8 +205,14 @@ void main() {
     await tester.pumpAndSettle();
     final swap = find.text('Swap colors · recolor artwork');
     await tester.ensureVisible(swap);
+    final beforeProposal = editor.previews.length;
     await tester.tap(swap);
     await tester.pumpAndSettle();
+    expect(
+      editor.previews.length,
+      beforeProposal + 1,
+      reason: 'a rejected proposal must retain the accepted preview without replaying it',
+    );
     expect(find.text('Transparent entry cannot be recolored'), findsOneWidget);
     await tester.tap(find.text('Apply'));
     await tester.pumpAndSettle();

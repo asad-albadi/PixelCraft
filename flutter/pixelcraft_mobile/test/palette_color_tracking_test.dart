@@ -52,6 +52,61 @@ class ColorNative extends NativeEditor {
 }
 
 void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  const library = String.fromEnvironment('PIXELCRAFT_NATIVE_LIBRARY');
+  test(
+    'real shared draft mapping follows a swapped and adjusted drawing slot',
+    () async {
+      final backend = NativeEditor();
+      await backend
+          .start(library: library)
+          .timeout(const Duration(seconds: 10));
+      final editor = EditorController(backend: backend);
+      try {
+        await editor
+            .command(0, a: 8, b: 8)
+            .timeout(const Duration(seconds: 10));
+        await editor
+            .edits([
+              {
+                'op': 'convert-indexed',
+                'palette': [
+                  [0, 0, 0, 0],
+                  [100, 20, 30, 255],
+                  [0, 0, 200, 255],
+                ],
+              },
+            ])
+            .timeout(const Duration(seconds: 10));
+        expect(editor.state['mode'], 'Indexed');
+        editor.setColor(0xff64141e);
+        final revision = editor.state['revision'] as int;
+        final success = await editor
+            .applyPalette([
+              {
+                'op': 'palette-swap',
+                'first': 1,
+                'second': 2,
+                'preserve_artwork': true,
+              },
+              {
+                'op': 'palette-adjust',
+                'slots': [2],
+                'space': 'rgb',
+                'delta': [10, 0, 0],
+              },
+            ], revision)
+            .timeout(const Duration(seconds: 10));
+        expect(success, isTrue);
+        expect(editor.color, 0xff6e141e);
+        expect((editor.state['palette'] as List)[2], [110, 20, 30, 255]);
+      } finally {
+        editor.dispose();
+        await backend.close();
+      }
+    },
+    skip: library.isEmpty,
+  );
   testWidgets('palette Apply follows a tracked drawing color', (tester) async {
     final editor = EditorController(backend: ColorNative());
     await tester.runAsync(() => editor.command(2));

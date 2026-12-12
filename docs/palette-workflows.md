@@ -42,3 +42,7 @@ RGB offsets use signed channel values; HSL saturation/lightness offsets use −1
 Mobile transactions retain the existing packet, command-count and raster allocation limits. Desktop previews are cancellable and scaled to the GPU limit or 1024 pixels on their longest side. Apply always commits full-resolution artwork; preview scaling does not change the project or export resolution.
 
 The Android worker requests an opt-in binary preview envelope containing small JSON metadata and RGBA8 pixels in one owned buffer. It reuses those pixels instead of compositing the committed frame again. Legacy FFI clients can continue requesting the original JSON response; see `crates/pixelcraft-ffi/include/pixelcraft.h` for layout and ownership.
+
+Desktop and Android use the same `PaletteDraft` request/result interface above the shared color
+engine. Preview results identify the exact request and swatch mapping; Apply evaluates the same
+operations and records one normal Undo step. See the [shared draft refactor and Windows checks](shared-palette-draft-windows-2026-12-12.md).
