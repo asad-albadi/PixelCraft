@@ -4,7 +4,7 @@ Open **Palette editor…** from the desktop Inspector or Android Colors panel. O
 
 Select swatches to edit together. **RGB** changes channels by relative byte offsets; **HSL** changes hue in degrees and saturation/lightness by percentage points. Each frame's palette is adjusted from its own original values, preserving palette animation. Alpha is retained. Preview changes before **Apply**; **Cancel**, closing the dialog or dismissing it leaves the document unchanged. Apply is one Undo step.
 
-The current-frame artwork preview stays above the editing controls on desktop and above Apply/Cancel on Android. Android starts from the current drawing color (the first matching slot if colors repeat), supports exact numeric offsets and **Reset adjustments**, and keeps the draft when rotating, resizing or opening the keyboard. An actual document revision change still invalidates the draft.
+The desktop editor is movable and resizable. The palette fits into its main pane, with adjustment controls and a current-frame artwork thumbnail alongside it. Narrow windows stack the panes. Apply, Cancel and Reset remain in the footer while the controls scroll. Android keeps its preview above Apply/Cancel, starts from the current drawing color (the first matching slot if colors repeat), supports exact numeric offsets and **Reset adjustments**, and keeps the draft when rotating, resizing or opening the keyboard. An actual document revision change still invalidates the draft.
 
 Indexed sprites recolor artwork by authored palette index, including duplicate-colored entries. RGB sprites change palette entries by default; enable **Also recolor matching artwork pixels** to replace exact RGBA matches. Conflicting replacements for duplicate RGBA colors are rejected. Grayscale sprites support palette editing and artwork-preserving rearrangement; convert to RGB or indexed mode for artwork recoloring.
 
@@ -17,7 +17,9 @@ With two selected swatches:
 
 The optional hexagonal board gives each swatch six neighbors. It is a separate view of the existing palette, so moving a swatch never changes its indexed slot or artwork. On desktop, **Document palette → Spatial** also exposes the saved arrangement as a normal painting picker; **Grid** retains the compact swatches. On Android, the board is currently available inside the palette editor.
 
-On desktop, drag a swatch to an empty cell or focus it and use arrow keys. The Q/R controls provide precise axial coordinates. On Android, long-press and drag a swatch; use the arrow controls for precise moves. Drag empty space to pan and pinch to zoom.
+On desktop, switch between **Board** and **Grid**, use **Fit** to see all colors, and zoom or pan to work on a larger arrangement. Drag a swatch to an empty cell or focus it and use arrow keys. **Organize** contains the swap, arrangement and precise Q/R controls. On Android, long-press and drag a swatch; use the arrow controls for precise moves. Drag empty space to pan and pinch to zoom.
+
+Unarranged desktop palettes start with a compact staggered board. Opening the editor does not save a new layout. Moving or arranging swatches records their displayed positions; explicitly saved layouts retain their authored coordinates. **Compact layout** deliberately replaces an existing arrangement with the compact layout through the normal preview and Apply workflow.
 
 The **active swatch** is the arrangement anchor, shown separately from group selection. **Arrange around active swatch…** proposes a deterministic arrangement by OKLab distance from that anchor. Confirm before replacing manual positions. The anchor stays in place. This is a similarity heuristic, not a guarantee of artistic harmony; manual placement remains available.
 

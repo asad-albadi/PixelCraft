@@ -1,5 +1,8 @@
 //! Palette workflow UI. Previews never enter committed document/Undo state.
+mod board;
+
 use super::*;
+use board::{BoardView, compact_cells, effective_cells, has_authored_layout, palette_board};
 use pixelcraft_automation::palette_draft::{PaletteDraft, PalettePreview};
 use serde_json::{Value, json};
 use std::sync::{
@@ -12,6 +15,7 @@ enum PaletteProposal {
     Swap(usize, usize, bool),
     Move(usize, [i16; 2]),
     Arrange(usize),
+    Compact,
 }
 
 struct PaletteWorker {
@@ -47,7 +51,7 @@ pub(super) struct PaletteEditor {
     anchor: usize,
     cell: [i16; 2],
     confirm_arrange: bool,
-    drag_origin: Option<(usize, Pos2)>,
+    viewport: BoardView,
 }
 
 impl PaletteEditor {
@@ -102,34 +106,54 @@ impl PaletteEditor {
         let preview = self
             .current_preview()
             .ok_or("Wait for the current palette preview")?;
+
+        let doc = &preview.document;
+        let mut commands = self.accepted.commands().to_vec();
+        let mut prepend_displayed_layout = false;
         let command = match proposal {
-            PaletteProposal::Swap(first, second, preserve_artwork) => json!({
-                "op": "palette-swap",
-                "first": first,
-                "second": second,
-                "preserve_artwork": preserve_artwork,
-            }),
+            PaletteProposal::Swap(first, second, preserve_artwork) => {
+                prepend_displayed_layout =
+                    preserve_artwork && first != second && !has_authored_layout(doc);
+                json!({
+                    "op": "palette-swap",
+                    "first": first,
+                    "second": second,
+                    "preserve_artwork": preserve_artwork,
+                })
+            }
             PaletteProposal::Move(slot, cell) => {
-                let doc = &preview.document;
-                let mut cells = (0..doc.palette.len())
-                    .map(|i| doc.palette_cell(i))
-                    .collect::<Vec<_>>();
+                let mut cells = effective_cells(doc);
+                if cells[slot] == cell {
+                    return Ok(());
+                }
                 cells[slot] = cell;
                 json!({"op": "palette-layout", "cells": cells})
             }
-            PaletteProposal::Arrange(anchor) => json!({"op": "palette-arrange", "anchor": anchor}),
+            PaletteProposal::Arrange(anchor) => {
+                prepend_displayed_layout = !has_authored_layout(doc);
+                json!({"op": "palette-arrange", "anchor": anchor})
+            }
+            PaletteProposal::Compact => {
+                let cells = compact_cells(doc.palette.len());
+                if cells == effective_cells(doc) {
+                    return Ok(());
+                }
+                json!({"op": "palette-layout", "cells": cells})
+            }
         };
-        // A move supplies the complete layout, so it supersedes only the preceding layout.
-        let draft = if command["op"] == "palette-layout"
-            && let Some((last, prefix)) = self.accepted.commands().split_last()
-            && last["op"] == "palette-layout"
+        if prepend_displayed_layout {
+            commands.push(json!({"op": "palette-layout", "cells": effective_cells(doc)}));
+        }
+        // A new layout can replace a preceding layout, but a swap or arrangement reads it.
+        if command["op"] == "palette-layout"
+            && commands
+                .last()
+                .is_some_and(|last| last["op"] == "palette-layout")
         {
-            let mut commands = prefix.to_vec();
-            commands.push(command);
-            PaletteDraft::new(&commands)?
-        } else {
-            self.accepted.with_command(command)?
-        };
+            commands.pop();
+        }
+        commands.push(command);
+        let draft = PaletteDraft::new(&commands)?;
         self.pending = Some(draft);
         self.notice = None;
         self.dirty = true;
@@ -171,8 +195,16 @@ impl PaletteEditor {
         match result {
             Ok((preview, image)) if preview.draft == worker.request => {
                 if let Some(proposal) = self.pending.take() {
+                    if let Some(source_slot) = self.preview.as_ref().and_then(|previous| {
+                        previous
+                            .slot_map
+                            .iter()
+                            .position(|&slot| slot == self.anchor)
+                    }) {
+                        self.anchor = preview.slot_map[source_slot];
+                    }
                     self.accepted = proposal;
-                    self.cell = preview.document.palette_cell(self.anchor);
+                    self.cell = effective_cells(&preview.document)[self.anchor];
                 }
                 self.texture = Some(ctx.load_texture(
                     "palette-batch-preview",
@@ -251,11 +283,11 @@ impl PixelCraft {
             notice: None,
             dirty: true,
             error: None,
-            board: false,
+            board: true,
             anchor,
-            cell: self.session.doc.palette_cell(anchor),
+            cell: effective_cells(&self.session.doc)[anchor],
             confirm_arrange: false,
-            drag_origin: None,
+            viewport: BoardView::default(),
         });
     }
     pub(super) fn apply_palette_editor(&mut self) -> Result<(), String> {
@@ -333,275 +365,42 @@ impl PixelCraft {
             self.status = "Palette preview cancelled because the sprite changed".into();
             return;
         }
+
         e.poll_preview(ctx);
-        let mut changed = false;
-        let mut proposal = None;
-        let mut apply = false;
-        let mut cancel = false;
-        let close = fluent::modal_dialog_sized(ctx, "Palette editor", 560., |ui| {
-            ui.horizontal(|ui| {
-                if let Some(texture) = &e.texture {
-                    ui.add(egui::Image::new(texture).fit_to_exact_size(texture.size_vec2() * (88. / texture.size_vec2().max_elem())).texture_options(egui::TextureOptions::NEAREST));
-                } else {
-                    ui.allocate_ui(Vec2::splat(88.), |ui| {
-                        ui.centered_and_justified(|ui| {
-                            ui.label(if e.error.is_some() { "Preview unavailable" } else { "Updating preview…" });
-                        });
-                    });
-                }
-                ui.vertical(|ui| {
-                    ui.strong("Artwork preview • current frame");
-                    ui.label(match e.source.color_mode {
-                        ColorMode::Indexed => "Indexed: selected entries update artwork across all frames.",
-                        ColorMode::Rgba if e.recolor => "RGBA: selected entries and exact matching pixels update across all frames.",
-                        ColorMode::Rgba => "RGBA: selected palette entries only; enable recoloring to update artwork.",
-                        ColorMode::Grayscale => "Grayscale: selected palette entries only.",
-                    });
-                    ui.small("Apply saves changes. Cancel keeps the original artwork and layout.");
-                });
+        let screen = ctx.content_rect();
+        let max_size = (screen.size() - Vec2::splat(20.)).max(Vec2::splat(1.));
+        let default_size = egui::vec2(900., 610.).min(max_size);
+        let modal_layer =
+            egui::LayerId::new(egui::Order::Foreground, egui::Id::new("palette-editor"));
+        ctx.memory_mut(|memory| memory.set_modal_layer(modal_layer));
+        let mut open = true;
+        let mut actions = EditorActions::default();
+        egui::Window::new("Palette editor")
+            .id(modal_layer.id)
+            .order(modal_layer.order)
+            .open(&mut open)
+            .collapsible(false)
+            .fade_in(false)
+            .drag_area(egui::WindowDrag::TitleBar)
+            .default_pos(screen.center() - default_size / 2.)
+            .default_size(default_size)
+            .min_size(egui::vec2(345., 270.).min(max_size))
+            .max_size(max_size)
+            .frame(egui::Frame::window(&ctx.style_of(ctx.theme())).inner_margin(10.))
+            .show(ctx, |ui| {
+                palette_editor_window(ui, &mut e, self.session.frame, &mut actions);
             });
-            ui.separator();
-            egui::ScrollArea::vertical()
-                .max_height((ctx.content_rect().height() - 330.).max(100.))
-                .min_scrolled_height((ctx.content_rect().height() - 330.).clamp(100., 470.))
-                .show(ui, |ui| {
-                    ui.add_enabled_ui(e.pending.is_none(), |ui| {
-                        ui.label("Select colors to edit together • applies across all frames");
-                        ui.horizontal(|ui| {
-                            ui.selectable_value(&mut e.board, false, "Swatches");
-                            ui.selectable_value(&mut e.board, true, "Spatial board");
-                        });
-                        if e.board {
-                            changed |= palette_board(ui, &mut e, self.session.frame, &mut proposal);
-                        } else {
-                            let swatch_count = e.view().palette.len();
-                            let display = e.view().palette_for(self.session.frame).to_vec();
-                            egui::ScrollArea::vertical()
-                                .id_salt("palette-edit-swatches")
-                                .max_height(180.)
-                                .show(ui, |ui| {
-                                    ui.horizontal_wrapped(|ui| {
-                                        for (slot, &p) in
-                                            display.iter().take(swatch_count).enumerate()
-                                        {
-                                            let selected = e.selected.contains(&slot);
-                                            let r = ui.add(
-                                                egui::Button::new(" ")
-                                                    .fill(Color32::from_rgba_unmultiplied(
-                                                        p[0], p[1], p[2], p[3],
-                                                    ))
-                                                    .min_size(Vec2::splat(32.))
-                                                    .selected(selected),
-                                            );
-                                            if selected {
-                                                let contrast = if p[3] < 128 {
-                                                    ui.visuals().text_color()
-                                                } else if u32::from(p[0]) * 299
-                                                    + u32::from(p[1]) * 587
-                                                    + u32::from(p[2]) * 114
-                                                    > 128000
-                                                {
-                                                    Color32::BLACK
-                                                } else {
-                                                    Color32::WHITE
-                                                };
-                                                let center = r.rect.center();
-                                                ui.painter().line_segment(
-                                                    [
-                                                        center + Vec2::new(-6., 0.),
-                                                        center + Vec2::new(-2., 4.),
-                                                    ],
-                                                    Stroke::new(2., contrast),
-                                                );
-                                                ui.painter().line_segment(
-                                                    [
-                                                        center + Vec2::new(-2., 4.),
-                                                        center + Vec2::new(6., -5.),
-                                                    ],
-                                                    Stroke::new(2., contrast),
-                                                );
-                                            }
-                                            let name = e
-                                                .view()
-                                                .palette_names
-                                                .get(slot)
-                                                .filter(|s| !s.is_empty())
-                                                .cloned()
-                                                .unwrap_or_else(|| format!("Color {slot}"));
-                                            r.widget_info(|| {
-                                                egui::WidgetInfo::selected(
-                                                    egui::WidgetType::Checkbox,
-                                                    true,
-                                                    selected,
-                                                    name.clone(),
-                                                )
-                                            });
-                                            if r.on_hover_text(format!(
-                                                "{name} • #{:02X}{:02X}{:02X}",
-                                                p[0], p[1], p[2]
-                                            ))
-                                            .clicked()
-                                            {
-                                                if selected {
-                                                    e.selected.retain(|&i| i != slot);
-                                                } else {
-                                                    e.selected.push(slot);
-                                                }
-                                                e.anchor = slot;
-                                                e.cell = e.view().palette_cell(slot);
-                                                changed = true;
-                                            }
-                                        }
-                                    });
-                                });
-                        }
-                        ui.horizontal(|ui| {
-                            if ui.button("Select all").clicked() {
-                                e.selected = (0..e.view().palette.len()).collect();
-                                changed = true;
-                            }
-                            if ui.button("Clear selection").clicked() {
-                                e.selected.clear();
-                                changed = true;
-                            }
-                            ui.label(format!("{} selected", e.selected.len()));
-                        });
-                        ui.separator();
-                        ui.horizontal(|ui| {
-                            changed |= ui.selectable_value(&mut e.use_hsl, false, "RGB").changed();
-                            changed |= ui.selectable_value(&mut e.use_hsl, true, "HSL").changed();
-                        });
-                        ui.scope(|ui| {
-                            ui.spacing_mut().slider_width =
-                                (ui.available_width() - 150.).clamp(100., 360.);
-                            ui.visuals_mut().selection.bg_fill = self.colors().accent;
-                            ui.visuals_mut().widgets.inactive.bg_fill = self.colors().accent;
-                            if e.use_hsl {
-                                for (i, label) in ["Hue °", "Saturation %", "Lightness %"]
-                                    .into_iter()
-                                    .enumerate()
-                                {
-                                    let range = if i == 0 { -360. ..=360. } else { -100. ..=100. };
-                                    changed |= ui
-                                        .add(egui::Slider::new(&mut e.hsl[i], range).text(label))
-                                        .changed();
-                                }
-                            } else {
-                                for (i, label) in ["Red", "Green", "Blue"].into_iter().enumerate() {
-                                    changed |= ui
-                                        .add(
-                                            egui::Slider::new(&mut e.rgb[i], -255..=255)
-                                                .text(label),
-                                        )
-                                        .changed();
-                                }
-                            }
-                        });
-                        if e.source.color_mode == ColorMode::Rgba {
-                            changed |= ui
-                                .checkbox(
-                                    &mut e.recolor,
-                                    "Also recolor matching pixels in artwork (exact RGBA)",
-                                )
-                                .changed();
-                        }
-                        let structural_ready = !changed && proposal.is_none() && e.current_preview().is_some();
-                        ui.add_enabled_ui(structural_ready && e.selected.len() == 2, |ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                for (preserve, label) in [
-                                    (true, "Swap positions • keep artwork"),
-                                    (false, "Swap colors • recolor artwork"),
-                                ] {
-                                    if !preserve && e.source.color_mode == ColorMode::Grayscale {
-                                        continue;
-                                    }
-                                    if ui.button(label).clicked() {
-                                        let [a, b] = [e.selected[0], e.selected[1]];
-                                        proposal = Some(PaletteProposal::Swap(a, b, preserve));
-                                    }
-                                }
-                            });
-                        });
-                        if e.selected.len() != 2 {
-                            ui.small("Select exactly two swatches to swap positions or colors.");
-                        }
-                        if e.board {
-                            ui.separator();
-                            ui.strong(format!("Active anchor: swatch {}", e.anchor + 1));
-                            ui.small("Moving and arranging use this anchor; color adjustments use all selected swatches.");
-                            ui.add_enabled_ui(structural_ready && proposal.is_none(), |ui| {
-                            ui.horizontal(|ui| {
-                                ui.add(
-                                    egui::DragValue::new(&mut e.cell[0])
-                                        .range(-256..=256)
-                                        .prefix("Q "),
-                                );
-                                ui.add(
-                                    egui::DragValue::new(&mut e.cell[1])
-                                        .range(-256..=256)
-                                        .prefix("R "),
-                                );
-                                if ui.button("Move anchor").clicked() {
-                                    proposal = Some(PaletteProposal::Move(e.anchor, e.cell));
-                                }
-                            });
-                            if ui.button("Arrange around anchor…").clicked() {
-                                e.confirm_arrange = true;
-                            }
-                            if e.confirm_arrange {
-                                ui.label(
-                                "Replace manual positions with an OKLab similarity arrangement?",
-                            );
-                                ui.horizontal(|ui| {
-                                    if ui.button("Replace arrangement").clicked() {
-                                        proposal = Some(PaletteProposal::Arrange(e.anchor));
-                                        e.confirm_arrange = false;
-                                    }
-                                    if ui.button("Keep manual layout").clicked() {
-                                        e.confirm_arrange = false;
-                                    }
-                                });
-                            }
-                            });
-                        }
-                        if let Some(notice) = &e.notice {
-                            ui.colored_label(ui.visuals().error_fg_color, notice);
-                        }
-                        if let Some(error) = &e.error {
-                            ui.colored_label(ui.visuals().error_fg_color, error);
-                        }
-                        if e.worker.is_some() {
-                            ui.spinner();
-                            ui.label("Updating preview…");
-                        }
-                    });
-                });
-            ui.separator();
-            ui.horizontal_wrapped(|ui| {
-                apply = ui
-                    .add_enabled(
-                        !changed && proposal.is_none() && e.current_preview().is_some(),
-                        egui::Button::new("Apply"),
-                    )
-                    .clicked();
-                cancel = ui.button("Cancel").clicked();
-                if ui
-                    .add_enabled(e.pending.is_none(), egui::Button::new("Reset adjustments"))
-                    .clicked()
-                {
-                    e.rgb = [0; 3];
-                    e.hsl = [0.; 3];
-                    changed = true;
-                }
-            });
-            cancel
-        });
-        if close {
+        let escape = !egui::Popup::is_any_open(ctx)
+            && ctx.memory(|memory| memory.top_modal_layer() == Some(modal_layer))
+            && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        if !open || actions.cancel || escape {
+            ctx.request_repaint();
             return;
         }
-        if changed {
+        let apply = actions.apply && !actions.changed && actions.proposal.is_none();
+        if actions.changed {
             e.controls_changed();
-        } else if let Some(proposal) = proposal
+        } else if let Some(proposal) = actions.proposal
             && let Err(error) = e.propose(proposal)
         {
             e.notice = Some(error);
@@ -620,140 +419,361 @@ impl PixelCraft {
     }
 }
 
-fn palette_board(
+#[derive(Default)]
+struct EditorActions {
+    changed: bool,
+    proposal: Option<PaletteProposal>,
+    apply: bool,
+    cancel: bool,
+}
+
+fn palette_editor_window(
     ui: &mut egui::Ui,
     e: &mut PaletteEditor,
     frame: usize,
-    proposal: &mut Option<PaletteProposal>,
-) -> bool {
-    let mut changed = false;
-    let view = e.view();
-    let cells = (0..view.palette.len())
-        .map(|i| view.palette_cell(i))
-        .collect::<Vec<_>>();
-    let frame_palette = view.palette_for(frame);
-    let colors = view
-        .palette
-        .iter()
-        .enumerate()
-        .map(|(i, &base)| frame_palette.get(i).copied().unwrap_or(base))
-        .collect::<Vec<_>>();
-    let can_move = e.current_preview().is_some();
-    let centers = cells
-        .iter()
-        .map(|c| {
-            Vec2::new(
-                1.73205 * (f32::from(c[0]) + f32::from(c[1]) / 2.),
-                1.5 * f32::from(c[1]),
-            )
-        })
-        .collect::<Vec<_>>();
-    let min = centers
-        .iter()
-        .fold(Vec2::splat(f32::INFINITY), |a, &b| a.min(b));
-    let max = centers
-        .iter()
-        .fold(Vec2::splat(f32::NEG_INFINITY), |a, &b| a.max(b));
-    let size = 18.;
-    let area = Vec2::new(
-        ((max.x - min.x + 2.) * size).max(200.),
-        ((max.y - min.y + 2.) * size).max(100.),
-    );
-    egui::ScrollArea::both()
-        .max_height(220.)
-        .id_salt("palette-board")
-        .show(ui, |ui| {
-            let (rect, _) = ui.allocate_exact_size(area, Sense::hover());
-            for (i, offset) in centers.iter().enumerate() {
-                let center = rect.min + (*offset - min + Vec2::splat(1.)) * size;
-                let r = ui.interact(
-                    Rect::from_center_size(center, Vec2::splat(30.)),
-                    ui.id().with(("cell", i)),
-                    if can_move {
-                        Sense::click_and_drag()
-                    } else {
-                        Sense::click()
-                    },
-                );
-                let p = colors[i];
-                let selected = e.selected.contains(&i);
-                let stroke = if selected || r.has_focus() {
-                    Stroke::new(2., ui.visuals().selection.stroke.color)
-                } else {
-                    Stroke::new(
-                        if r.hovered() { 2. } else { 1. },
-                        ui.visuals().widgets.noninteractive.bg_stroke.color,
-                    )
-                };
-                let points = (0..6)
-                    .map(|j| {
-                        let a = (60. * j as f32 - 30.).to_radians();
-                        center + Vec2::angled(a) * 16.
-                    })
-                    .collect();
-                ui.painter().add(egui::Shape::convex_polygon(
-                    points,
-                    Color32::from_rgba_unmultiplied(p[0], p[1], p[2], p[3]),
-                    stroke,
-                ));
-                r.widget_info(|| {
-                    egui::WidgetInfo::selected(
-                        egui::WidgetType::Checkbox,
-                        true,
-                        selected,
-                        format!("Palette color {i}"),
-                    )
-                });
-                if r.clicked() {
-                    if selected {
-                        e.selected.retain(|&s| s != i);
-                    } else {
-                        e.selected.push(i);
-                    }
-                    e.anchor = i;
-                    e.cell = cells[i];
-                    changed = true;
-                }
-                if r.drag_started() {
-                    e.drag_origin = ui
-                        .input(|input| input.pointer.press_origin())
-                        .map(|p| (i, p));
-                }
-                let mut cell = cells[i];
-                if r.drag_stopped() {
-                    let delta = e
-                        .drag_origin
-                        .take()
-                        .filter(|(slot, _)| *slot == i)
-                        .and_then(|(_, start)| r.interact_pointer_pos().map(|end| end - start))
-                        .unwrap_or_default();
-                    let dr = (delta.y / (1.5 * size)).round() as i16;
-                    let dq = (delta.x / (1.73205 * size) - f32::from(dr) / 2.).round() as i16;
-                    cell = [cell[0].saturating_add(dq), cell[1].saturating_add(dr)];
-                }
-                if can_move && r.has_focus() {
-                    ui.input(|input| {
-                        for (key, d) in [
-                            (egui::Key::ArrowLeft, [-1, 0]),
-                            (egui::Key::ArrowRight, [1, 0]),
-                            (egui::Key::ArrowUp, [0, -1]),
-                            (egui::Key::ArrowDown, [0, 1]),
-                        ] {
-                            if input.key_pressed(key) {
-                                cell = [cell[0] + d[0], cell[1] + d[1]];
-                            }
-                        }
-                    });
-                }
-                if can_move && cell != cells[i] {
-                    *proposal = Some(PaletteProposal::Move(i, cell));
-                }
+    actions: &mut EditorActions,
+) {
+    // Measure the footer before giving the panes the remaining height. The window
+    // uses the last frame's content size as a lower bound when it is idle.
+    ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+        palette_editor_footer(ui, e, actions);
+        ui.separator();
+        let size = ui.available_size();
+        ui.allocate_ui_with_layout(size, egui::Layout::top_down(egui::Align::Min), |ui| {
+            palette_editor_panes(ui, e, frame, actions, size);
+        });
+    });
+}
+
+fn palette_editor_panes(
+    ui: &mut egui::Ui,
+    e: &mut PaletteEditor,
+    frame: usize,
+    actions: &mut EditorActions,
+    size: Vec2,
+) {
+    let spacing = ui.spacing().item_spacing;
+    if size.x >= 680. {
+        let controls_width = 270.;
+        let board_width = size.x - controls_width - 2. * spacing.x;
+        ui.horizontal_top(|ui| {
+            ui.allocate_ui_with_layout(
+                egui::vec2(board_width, size.y),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| board_pane(ui, e, frame, actions, egui::vec2(board_width, size.y)),
+            );
+            ui.add_space(spacing.x);
+            controls_pane(ui, e, frame, actions, egui::vec2(controls_width, size.y));
+        });
+    } else {
+        let board_height = size.y * 0.65;
+        board_pane(ui, e, frame, actions, egui::vec2(size.x, board_height));
+        controls_pane(
+            ui,
+            e,
+            frame,
+            actions,
+            egui::vec2(size.x, (size.y - board_height - spacing.y).max(1.)),
+        );
+    }
+}
+
+fn palette_editor_footer(ui: &mut egui::Ui, e: &mut PaletteEditor, actions: &mut EditorActions) {
+    ui.horizontal(|ui| {
+        let reset = ui.add_enabled(e.pending.is_none(), egui::Button::new("Reset"));
+        if reset
+            .clone()
+            .on_hover_text("Reset RGB and HSL adjustments")
+            .clicked()
+        {
+            e.rgb = [0; 3];
+            e.hsl = [0.; 3];
+            actions.changed = true;
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let apply = ui.add_enabled(
+                !actions.changed && e.current_preview().is_some(),
+                egui::Button::new("Apply"),
+            );
+            let cancel = ui.button("Cancel");
+            actions.apply = apply.clicked();
+            actions.cancel = cancel.clicked();
+            #[cfg(test)]
+            {
+                record_rect(ui.ctx(), "palette-editor-apply", apply.rect);
+                record_rect(ui.ctx(), "palette-editor-cancel", cancel.rect);
+                record_rect(ui.ctx(), "palette-editor-reset", reset.rect);
             }
         });
-    if ui.input(|input| input.pointer.any_released()) {
-        e.drag_origin = None;
+    });
+}
+
+fn board_pane(
+    ui: &mut egui::Ui,
+    e: &mut PaletteEditor,
+    frame: usize,
+    actions: &mut EditorActions,
+    size: Vec2,
+) {
+    let toolbar = ui.horizontal(|ui| {
+        let switched = ui.selectable_value(&mut e.board, true, "Board").changed()
+            | ui.selectable_value(&mut e.board, false, "Grid").changed();
+        if switched {
+            e.viewport.fit();
+        }
+        ui.separator();
+        if ui.button("Fit").on_hover_text("Fit every swatch").clicked() {
+            e.viewport.fit();
+        }
+        if ui.button("−").on_hover_text("Zoom out").clicked() {
+            e.viewport.zoom_by(1. / 1.25, Vec2::ZERO);
+        }
+        if ui.button("+").on_hover_text("Zoom in").clicked() {
+            e.viewport.zoom_by(1.25, Vec2::ZERO);
+        }
+        if ui
+            .selectable_label(e.viewport.pan_mode, "Pan")
+            .on_hover_text("Drag to pan the view")
+            .clicked()
+        {
+            e.viewport.pan_mode = !e.viewport.pan_mode;
+        }
+        ui.weak(format!("{}%", e.viewport.zoom_percent()));
+    });
+    let viewport = egui::vec2(
+        size.x,
+        (size.y - toolbar.response.rect.height() - ui.spacing().item_spacing.y).max(1.),
+    );
+    actions.changed |= palette_board(ui, e, frame, &mut actions.proposal, viewport);
+}
+
+fn controls_pane(
+    ui: &mut egui::Ui,
+    e: &mut PaletteEditor,
+    frame: usize,
+    actions: &mut EditorActions,
+    size: Vec2,
+) {
+    ui.allocate_ui_with_layout(size, egui::Layout::top_down(egui::Align::Min), |ui| {
+        ui.set_width(size.x);
+        egui::ScrollArea::vertical()
+            .id_salt("palette-editor-controls")
+            .max_height(size.y)
+            .min_scrolled_height(size.y)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                active_swatch(ui, e, frame);
+                ui.horizontal(|ui| {
+                    ui.small(format!("{} selected", e.selected.len()));
+                    ui.add_enabled_ui(e.pending.is_none(), |ui| {
+                        if ui.small_button("Select all").clicked() {
+                            e.selected = (0..e.view().palette.len()).collect();
+                            actions.changed = true;
+                        }
+                        if ui
+                            .small_button("Clear")
+                            .on_hover_text("Clear selection")
+                            .clicked()
+                        {
+                            e.selected.clear();
+                            actions.changed = true;
+                        }
+                    });
+                });
+                ui.separator();
+                ui.add_enabled_ui(e.pending.is_none(), |ui| {
+                    color_adjustments(ui, e, &mut actions.changed);
+                });
+                ui.separator();
+                egui::CollapsingHeader::new("Organize")
+                    .default_open(false)
+                    .show(ui, |ui| organize_palette(ui, e, actions));
+                if let Some(message) = e.error.as_ref().or(e.notice.as_ref()) {
+                    ui.colored_label(ui.visuals().error_fg_color, message);
+                } else if e.worker.is_some() {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.weak("Updating preview…");
+                    });
+                }
+                fluent::reveal_focused_control(ui, &[]);
+            });
+    });
+}
+
+fn palette_label(doc: &Document, slot: usize) -> std::borrow::Cow<'_, str> {
+    match doc.palette_names.get(slot).filter(|name| !name.is_empty()) {
+        Some(name) => match name.char_indices().nth(128) {
+            Some((index, _)) => format!("{}…", &name[..index]).into(),
+            None => name.as_str().into(),
+        },
+        None => format!("Color {}", slot + 1).into(),
     }
-    changed
+}
+
+fn active_swatch(ui: &mut egui::Ui, e: &PaletteEditor, frame: usize) {
+    let doc = e.view();
+    let [r, g, b, a] = doc
+        .palette_for(frame)
+        .get(e.anchor)
+        .copied()
+        .unwrap_or(doc.palette[e.anchor]);
+    ui.horizontal(|ui| {
+        let (swatch, _) = ui.allocate_exact_size(Vec2::splat(34.), Sense::hover());
+        ui.painter().rect(
+            swatch,
+            4,
+            Color32::from_rgba_unmultiplied(r, g, b, a),
+            Stroke::new(1., ui.visuals().widgets.noninteractive.bg_stroke.color),
+            egui::StrokeKind::Inside,
+        );
+        let thumbnail_width = 44.;
+        let label_width =
+            (ui.available_width() - thumbnail_width - ui.spacing().item_spacing.x).max(1.);
+        ui.allocate_ui_with_layout(
+            egui::vec2(label_width, 0.),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                ui.add(
+                    egui::Label::new(egui::RichText::new(palette_label(doc, e.anchor)).strong())
+                        .truncate(),
+                );
+                ui.monospace(format!("#{r:02X}{g:02X}{b:02X}"));
+            },
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let (box_rect, box_response) =
+                ui.allocate_exact_size(Vec2::splat(thumbnail_width), Sense::hover());
+            let painter = ui.painter();
+            painter.rect_filled(box_rect, 4, ui.visuals().extreme_bg_color);
+            if let Some(texture) = &e.texture {
+                let size = texture.size_vec2() * (40. / texture.size_vec2().max_elem());
+                painter.image(
+                    texture.id(),
+                    Rect::from_center_size(box_rect.center(), size),
+                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1., 1.)),
+                    Color32::WHITE,
+                );
+            }
+            box_response.on_hover_text("Artwork preview • current frame");
+        });
+    });
+}
+
+fn color_adjustments(ui: &mut egui::Ui, e: &mut PaletteEditor, changed: &mut bool) {
+    ui.horizontal(|ui| {
+        *changed |= ui.selectable_value(&mut e.use_hsl, false, "RGB").changed();
+        *changed |= ui.selectable_value(&mut e.use_hsl, true, "HSL").changed();
+    });
+    ui.scope(|ui| {
+        ui.spacing_mut().slider_width = (ui.available_width() - 150.).clamp(64., 148.);
+        ui.spacing_mut().slider_rail_height = 4.;
+        let visuals = ui.visuals_mut();
+        visuals.widgets.inactive.bg_fill = visuals
+            .window_fill
+            .lerp_to_gamma(visuals.text_color(), 0.25);
+        visuals.slider_trailing_fill = true;
+        visuals.handle_shape = egui::style::HandleShape::Circle;
+        if e.use_hsl {
+            for (component, value) in ["Hue", "Saturation", "Lightness"]
+                .into_iter()
+                .zip(&mut e.hsl)
+            {
+                let (range, suffix) = if component == "Hue" {
+                    (-360. ..=360., "°")
+                } else {
+                    (-100. ..=100., "%")
+                };
+                *changed |= ui
+                    .add(
+                        egui::Slider::new(value, range)
+                            .text(component)
+                            .suffix(suffix),
+                    )
+                    .changed();
+            }
+        } else {
+            for (component, value) in ["Red", "Green", "Blue"].into_iter().zip(&mut e.rgb) {
+                *changed |= ui
+                    .add(egui::Slider::new(value, -255..=255).text(component))
+                    .changed();
+            }
+        }
+    });
+    match e.source.color_mode {
+        ColorMode::Rgba => {
+            *changed |= ui
+                .checkbox(&mut e.recolor, "Recolor matching pixels")
+                .on_hover_text("Change pixels with an exact RGBA match across all frames")
+                .changed();
+        }
+        ColorMode::Indexed => {
+            ui.small("Adjustments update indexed artwork across all frames.");
+        }
+        ColorMode::Grayscale => {}
+    }
+}
+
+fn organize_palette(ui: &mut egui::Ui, e: &mut PaletteEditor, actions: &mut EditorActions) {
+    let ready = !actions.changed && actions.proposal.is_none() && e.current_preview().is_some();
+    ui.add_enabled_ui(ready, |ui| {
+        if let [first, second] = e.selected.as_slice() {
+            if ui.button("Swap positions • keep artwork").clicked() {
+                actions.proposal = Some(PaletteProposal::Swap(*first, *second, true));
+            }
+            if e.source.color_mode != ColorMode::Grayscale
+                && ui.button("Swap colors • recolor artwork").clicked()
+            {
+                actions.proposal = Some(PaletteProposal::Swap(*first, *second, false));
+            }
+        } else {
+            ui.small("Select two swatches to swap.");
+        }
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::DragValue::new(&mut e.cell[0])
+                    .range(-256..=256)
+                    .prefix("Q "),
+            );
+            ui.add(
+                egui::DragValue::new(&mut e.cell[1])
+                    .range(-256..=256)
+                    .prefix("R "),
+            );
+            if ui.button("Move active").clicked() {
+                actions.proposal = Some(PaletteProposal::Move(e.anchor, e.cell));
+            }
+        });
+        if e.confirm_arrange {
+            ui.label("Replace the layout with an OKLab similarity arrangement?");
+            ui.horizontal(|ui| {
+                if ui.button("Arrange").clicked() {
+                    actions.proposal = Some(PaletteProposal::Arrange(e.anchor));
+                    e.confirm_arrange = false;
+                }
+                if ui.button("Keep layout").clicked() {
+                    e.confirm_arrange = false;
+                }
+            });
+        } else if ui.button("Arrange around active…").clicked() {
+            e.confirm_arrange = true;
+        }
+        if ui
+            .add_enabled(
+                has_authored_layout(e.view()),
+                egui::Button::new("Compact layout"),
+            )
+            .on_hover_text("Replace the board positions with compact staggered rows")
+            .clicked()
+        {
+            actions.proposal = Some(PaletteProposal::Compact);
+        }
+    });
+}
+
+#[cfg(test)]
+fn record_rect(ctx: &egui::Context, id: &str, rect: Rect) {
+    ctx.data_mut(|data| data.insert_temp(egui::Id::new(id), rect));
 }
 
 fn bounded_palette_image(
@@ -792,6 +812,19 @@ fn bounded_palette_image(
 #[cfg(test)]
 mod preview_tests {
     use super::*;
+
+    #[test]
+    fn palette_labels_bound_unicode_text_without_changing_native_names() {
+        let mut doc = Document::new(1, 1);
+        let displayed = "色".repeat(128);
+        let name = format!("{displayed}🎨additional characters");
+        doc.palette_names = vec![name.clone(), "Ink".into()];
+        assert_eq!(palette_label(&doc, 0), format!("{displayed}…"));
+        assert_eq!(palette_label(&doc, 1), "Ink");
+        assert_eq!(palette_label(&doc, 2), "Color 3");
+        assert_eq!(doc.palette_names[0], name);
+    }
+
     #[test]
     fn palette_preview_is_bounded_by_gpu_limit_and_cancellable() {
         let doc = Document::new(16384, 1);
@@ -1012,6 +1045,12 @@ pub(crate) mod selection_tests {
     fn evaluated_palette_preview_is_visible_inside_the_dialog() {
         let ctx = egui::Context::default();
         let mut app = PixelCraft::with_context(&ctx, None);
+        let active = app.palette_index;
+        app.session
+            .doc
+            .palette_names
+            .resize(active + 1, String::new());
+        app.session.doc.palette_names[active] = "色".repeat(10_000);
         app.open_palette_editor();
         draw_until(&ctx, &mut app, preview_ready);
         let id = app.palette_edit_texture().unwrap().id();
@@ -1078,7 +1117,7 @@ mod board_interaction_tests {
         {
             let mut out = ctx.run_ui(input, |ui| {
                 let mut proposal = None;
-                if palette_board(ui, e, 0, &mut proposal) {
+                if palette_board(ui, e, 0, &mut proposal, ui.available_size()) {
                     e.controls_changed();
                 } else if let Some(proposal) = proposal {
                     e.propose(proposal).unwrap();
@@ -1096,64 +1135,193 @@ mod board_interaction_tests {
             modifiers: Default::default(),
         }
     }
+
     #[test]
-    fn click_a_then_drag_b_to_empty_cell() {
+    fn fits_every_honeycomb_swatch_in_the_board_at_open() {
         let ctx = egui::Context::default();
-        // Modal frames and the standalone board must not share egui's hit-testing layers.
-        let dialog_ctx = egui::Context::default();
-        let mut app = PixelCraft::with_context(&dialog_ctx, None);
+        let mut app = PixelCraft::with_context(&ctx, None);
+        let mut source = Document::new(1, 1);
+        source
+            .import_palette((0..=255).map(|i| [i, 70, 90, 255]).collect())
+            .unwrap();
+        app.open_document(source.clone(), None);
         app.open_palette_editor();
-        draw_until(&dialog_ctx, &mut app, preview_ready);
+        draw_until(&ctx, &mut app, preview_ready);
+
         let mut e = app.palette_editor.take().unwrap();
-        render(&ctx, &mut e, vec![]);
-        let out = render(&ctx, &mut e, vec![]);
-        let centers = out
+        let board_ctx = egui::Context::default();
+        render(&board_ctx, &mut e, vec![]);
+        let out = render(&board_ctx, &mut e, vec![]);
+        let visible = out
             .shapes
             .iter()
-            .filter_map(|p| {
-                if let egui::Shape::Path(p) = &p.shape {
-                    if p.points.len() == 6 {
-                        Some(p.points.iter().fold(Vec2::ZERO, |a, p| a + p.to_vec2()) / 6.)
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
+            .filter(|shape| {
+                matches!(&shape.shape, egui::Shape::Path(path)
+                    if path.points.len() == 6
+                        && path.points.iter().all(|&point| shape.clip_rect.contains(point)))
             })
-            .collect::<Vec<_>>();
-        assert!(centers.len() >= 2);
-        let a = centers[0].to_pos2();
-        let b = centers[1].to_pos2();
-        let target = b + Vec2::new(7. * 1.73205 * 18., 0.);
+            .count();
+        assert_eq!(visible, 256, "every hex must be fully visible at Fit");
+
+        app.palette_editor = Some(e);
+        app.apply_palette_editor().unwrap();
+        assert_eq!(app.session.doc, source);
+        assert!(app.undo.is_empty());
+    }
+
+    #[test]
+    fn preserve_swap_materializes_the_displayed_cells() {
+        let ctx = egui::Context::default();
+        let mut app = PixelCraft::with_context(&ctx, None);
+        let mut source = Document::new(1, 1);
+        source
+            .import_palette((0..16).map(|i| [i, 70, 90, 255]).collect())
+            .unwrap();
+        app.open_document(source.clone(), None);
+        app.palette_index = 0;
+        app.open_palette_editor();
+        draw_until(&ctx, &mut app, preview_ready);
+        app.palette_editor
+            .as_mut()
+            .unwrap()
+            .propose(PaletteProposal::Swap(0, 4, true))
+            .unwrap();
+        draw_until(&ctx, &mut app, preview_ready);
+        let preview = app.palette_editor.as_ref().unwrap();
+        assert_eq!((preview.anchor, preview.cell), (4, [0, 0]));
+        app.apply_palette_editor().unwrap();
+
+        assert_eq!(app.session.doc.palette[4], source.palette[0]);
+        assert_eq!(app.session.doc.palette_cell(4), [0, 0]);
+        assert_eq!(app.session.doc.palette_cell(0), [0, 1]);
+        assert_eq!(app.session.doc.palette_cell(15), [2, 3]);
+        assert_eq!(app.undo.len(), 1);
+        app.undo();
+        assert_eq!(app.session.doc, source);
+    }
+
+    fn swatch_center(ctx: &egui::Context, slot: usize) -> Pos2 {
+        ctx.data(|data| data.get_temp::<Rect>(egui::Id::new(("palette-editor-slot", slot))))
+            .unwrap()
+            .center()
+    }
+
+    #[test]
+    fn arrow_moves_keep_keyboard_focus_on_the_clicked_swatch() {
+        let ctx = egui::Context::default();
+        let dialog_ctx = egui::Context::default();
+        let mut app = PixelCraft::with_context(&dialog_ctx, None);
+        let mut source = Document::new(1, 1);
+        source
+            .import_palette(vec![[80, 90, 100, 255], [90, 80, 110, 255]])
+            .unwrap();
+        source.palette_layout = vec![Some([0, 0]), Some([3, 0])];
+        app.open_document(source, None);
+        app.open_palette_editor();
+        draw_until(&dialog_ctx, &mut app, preview_ready);
+        let mut editor = app.palette_editor.take().unwrap();
+        render(&ctx, &mut editor, vec![]);
+        render(&ctx, &mut editor, vec![]);
+        let center = swatch_center(&ctx, 0);
         render(
             &ctx,
-            &mut e,
+            &mut editor,
+            vec![egui::Event::PointerMoved(center), button(center, true)],
+        );
+        render(&ctx, &mut editor, vec![button(center, false)]);
+        let key = |pressed| egui::Event::Key {
+            key: egui::Key::ArrowRight,
+            physical_key: Some(egui::Key::ArrowRight),
+            pressed,
+            repeat: false,
+            modifiers: Default::default(),
+        };
+        for q in [1, 2] {
+            app.palette_editor = Some(editor);
+            draw_until(&dialog_ctx, &mut app, preview_ready);
+            editor = app.palette_editor.take().unwrap();
+            render(&ctx, &mut editor, vec![key(true)]);
+            assert!(
+                editor.pending.is_some(),
+                "each arrow press must move the clicked swatch"
+            );
+            render(&ctx, &mut editor, vec![key(false)]);
+            app.palette_editor = Some(editor);
+            draw_until(&dialog_ctx, &mut app, preview_ready);
+            editor = app.palette_editor.take().unwrap();
+            assert_eq!(editor.view().palette_cell(0), [q, 0]);
+            assert_eq!(editor.view().palette_cell(1), [3, 0]);
+        }
+    }
+
+    #[test]
+    fn click_a_then_drag_b_after_zooming_and_panning() {
+        let ctx = egui::Context::default();
+        let dialog_ctx = egui::Context::default();
+        let mut app = PixelCraft::with_context(&dialog_ctx, None);
+        let mut source = Document::new(1, 1);
+        source
+            .import_palette((0..16).map(|i| [i, 70, 90, 255]).collect())
+            .unwrap();
+        app.open_document(source, None);
+        app.open_palette_editor();
+        draw_until(&dialog_ctx, &mut app, preview_ready);
+        let mut editor = app.palette_editor.take().unwrap();
+        editor.viewport.zoom_by(3.2, Vec2::ZERO);
+        render(&ctx, &mut editor, vec![]);
+        render(&ctx, &mut editor, vec![]);
+        let before_pan = swatch_center(&ctx, 0);
+        let start = swatch_center(&ctx, 5);
+        let end = start + egui::vec2(0., 40.);
+        let pan_button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            pressed,
+            button: egui::PointerButton::Middle,
+            modifiers: Default::default(),
+        };
+        render(
+            &ctx,
+            &mut editor,
+            vec![egui::Event::PointerMoved(start), pan_button(start, true)],
+        );
+        render(&ctx, &mut editor, vec![egui::Event::PointerMoved(end)]);
+        render(&ctx, &mut editor, vec![pan_button(end, false)]);
+        let a = swatch_center(&ctx, 0);
+        let b = swatch_center(&ctx, 1);
+        assert!(a.y > before_pan.y, "pan should move the visible swatches");
+
+        render(
+            &ctx,
+            &mut editor,
             vec![egui::Event::PointerMoved(a), button(a, true)],
         );
-        render(&ctx, &mut e, vec![button(a, false)]);
+        render(&ctx, &mut editor, vec![button(a, false)]);
         assert!(
-            e.drag_origin.is_none(),
-            "selection must not retain a drag origin"
+            editor.selected.is_empty(),
+            "click should hit the swatch after pan"
         );
-        app.palette_editor = Some(e);
+        assert!(!board::gesture_in_progress(&editor.viewport));
+        app.palette_editor = Some(editor);
         draw_until(&dialog_ctx, &mut app, preview_ready);
-        let mut e = app.palette_editor.take().unwrap();
+        let mut editor = app.palette_editor.take().unwrap();
+
+        let grab = b + (b - a) * 0.35;
+        let target = b + (b - a) * 2.62;
         render(
             &ctx,
-            &mut e,
-            vec![egui::Event::PointerMoved(b), button(b, true)],
+            &mut editor,
+            vec![egui::Event::PointerMoved(grab), button(grab, true)],
         );
-        render(&ctx, &mut e, vec![egui::Event::PointerMoved(target)]);
-        render(&ctx, &mut e, vec![button(target, false)]);
-        assert!(e.pending.is_some(), "drag must propose a layout change");
-        app.palette_editor = Some(e);
+        render(&ctx, &mut editor, vec![egui::Event::PointerMoved(target)]);
+        render(&ctx, &mut editor, vec![button(target, false)]);
+        assert!(
+            editor.pending.is_some(),
+            "drag must propose a layout change"
+        );
+        app.palette_editor = Some(editor);
         draw_until(&dialog_ctx, &mut app, preview_ready);
         app.apply_palette_editor().unwrap();
-        assert_eq!(
-            app.session.doc.palette_cell(1),
-            [8, 0],
-            "first drag after selecting another swatch must move B"
-        );
+        assert_eq!(app.session.doc.palette_cell(1), [4, 0]);
+        assert_eq!(app.session.doc.palette_cell(15), [2, 3]);
     }
 }
