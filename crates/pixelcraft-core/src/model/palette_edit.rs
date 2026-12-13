@@ -7,7 +7,36 @@ fn clear_replacements(before: &[Pixel], after: &[Pixel], transparent: usize) -> 
     for (i, (&a, &b)) in before.iter().zip(after).enumerate() {
         slots[i] = i != transparent && a != b && b != super::CLEAR;
     }
+    // An authored index outside a short frame palette resolves by cached RGBA.
+    // Include implicit clear pixels whose fallback slot changes, both when
+    // planning allocation and when traversing the sparse raster.
+    if clear_fallback_changes(before, after, transparent) {
+        slots[after.len()..].fill(true);
+    }
     slots
+}
+
+fn clear_fallback_changes(before: &[Pixel], after: &[Pixel], transparent: usize) -> bool {
+    let Some(fallback) = before.iter().enumerate().position(|(slot, &color)| {
+        let mut effective = color;
+        if slot == transparent {
+            effective[3] = 0;
+        }
+        effective == super::CLEAR
+    }) else {
+        return false;
+    };
+    let Some(&color) = after.get(fallback) else {
+        return false;
+    };
+    if before.get(fallback) == Some(&color) {
+        return false;
+    }
+    let mut effective = color;
+    if fallback == transparent {
+        effective[3] = 0;
+    }
+    effective != super::CLEAR
 }
 
 fn used_slots(
@@ -400,10 +429,17 @@ impl Document {
                             .zip(next.palette_for(f))
                             .any(|(&a, &b)| a == super::CLEAR && b != super::CLEAR)
                     } else {
-                        !indexed
-                            && maps[frame_maps[f]]
-                                .get(&super::CLEAR)
-                                .is_some_and(|&p| p != super::CLEAR)
+                        (indexed
+                            && meta.indices.is_none()
+                            && clear_fallback_changes(
+                                old.palette_for(f),
+                                next.palette_for(f),
+                                old.transparent_index,
+                            ))
+                            || (!indexed
+                                && maps[frame_maps[f]]
+                                    .get(&super::CLEAR)
+                                    .is_some_and(|&p| p != super::CLEAR))
                     };
                     let size = if expands {
                         source.len().div_ceil(super::PIXEL_BLOCK) * super::PIXEL_BLOCK
@@ -543,6 +579,9 @@ impl Document {
                         // Sparse clear pixels stay clear unless authored indices identify an opaque slot.
                         if source.is_dense()
                             || layer.background
+                            || (indexed
+                                && meta.indices.is_none()
+                                && clear_fallback_changes(palette, updated, old.transparent_index))
                             || (!indexed
                                 && maps[frame_maps[f]]
                                     .get(&super::CLEAR)
@@ -579,9 +618,7 @@ impl Document {
                                         if i.is_multiple_of(4096) && cancelled() {
                                             return Err("Palette edit cancelled".into());
                                         }
-                                        if replacements[slot as usize]
-                                            && source[i] == super::CLEAR
-                                            && slot as usize != old.transparent_index
+                                        if replacements[slot as usize] && source[i] == super::CLEAR
                                         {
                                             let c = resolve(i, super::CLEAR);
                                             if c != super::CLEAR {

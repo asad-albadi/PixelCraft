@@ -47,3 +47,7 @@ An independent code/security review and targeted rechecks found and resolved all
 ## Scope and limits
 
 Physical Android hardware, Windows and macOS were not exercised for this change. Phone/tablet runtime checks used emulators. Spatial layout is native `.pixel` metadata; other formats do not retain it. Global palette editing targets shared/base slots and preserves frame-only extras. Automatic arrangement is a deterministic OKLab similarity suggestion, not an artistic harmony optimizer. Existing Android document, command and allocation budgets remain in force.
+
+## Linux follow-up, 2026-12-13
+
+See [latest Linux review and validation](palette-review-linux-2026-12-13.md) for the PR update review, sparse-fallback fixes, 915 Rust tests, 70 Flutter tests, desktop rendering and Android emulator checks.

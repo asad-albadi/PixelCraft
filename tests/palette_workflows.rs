@@ -170,6 +170,69 @@ fn palette_short_frame_palettes_keep_legacy_color_fallback_variants_separate() {
 }
 
 #[test]
+fn palette_sparse_short_frame_clear_fallback_matches_dense_recolor() {
+    use std::sync::Arc;
+    let mask = [10, 10, 10, 255];
+    let red = [200, 0, 0, 255];
+    for authored in [false, true] {
+        for transparent in [0, 3] {
+            let mut sparse = Document::new(1, 1);
+            sparse
+                .import_palette(vec![mask, CLEAR, red, CLEAR])
+                .unwrap();
+            sparse.color_mode = ColorMode::Indexed;
+            sparse.transparent_index = transparent;
+            sparse.layers[0].cel_meta[0].indices = authored.then(|| Arc::new(vec![3]));
+            sparse.frame_palettes = vec![vec![mask, CLEAR, red]];
+            sparse.validate().unwrap();
+            let mut dense = sparse.clone();
+            dense.layers[0].cels[0] = vec![CLEAR].into();
+            sparse.swap_palette_entries(1, 2, false).unwrap();
+            dense.swap_palette_entries(1, 2, false).unwrap();
+            assert_eq!(dense.layers[0].cels[0][0], red);
+            assert_eq!(
+                sparse.layers[0].cels[0][0], red,
+                "transparent slot {transparent}"
+            );
+        }
+    }
+}
+
+#[test]
+fn palette_sparse_short_frame_clear_fallback_is_preflighted() {
+    use std::{cell::Cell, sync::Arc};
+    for authored in [false, true] {
+        let mask = [10, 10, 10, 255];
+        let mut d = Document::new(4000, 4000);
+        d.import_palette(vec![mask, CLEAR, [200, 0, 0, 255], CLEAR])
+            .unwrap();
+        d.color_mode = ColorMode::Indexed;
+        d.transparent_index = 3;
+        for _ in 0..8 {
+            d.add_frame(0, false);
+        }
+        let indices = Arc::new(vec![3; 16_000_000]);
+        for meta in &mut d.layers[0].cel_meta {
+            meta.indices = authored.then(|| Arc::clone(&indices));
+        }
+        d.frame_palettes = (0..9)
+            .map(|frame| vec![mask, CLEAR, [200, frame, 0, 255]])
+            .collect();
+        d.validate().unwrap();
+        let before = d.clone();
+        let calls = Cell::new(0);
+        let error = d
+            .swap_palette_entries_until(1, 2, false, || {
+                calls.set(calls.get() + 1);
+                calls.get() > 45_000
+            })
+            .unwrap_err();
+        assert!(error.contains("allocation budget"), "{error}");
+        assert_eq!(d, before);
+    }
+}
+
+#[test]
 fn palette_rgb_adjustment_clamps_and_preserves_alpha() {
     let mut d = Document::new(2, 1);
     d.import_palette(vec![CLEAR, [250, 10, 20, 127]]).unwrap();
