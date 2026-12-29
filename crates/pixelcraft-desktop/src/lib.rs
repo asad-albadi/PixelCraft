@@ -7800,6 +7800,7 @@ fn standalone_check(root: PathBuf) -> Result<(), String> {
     Ok(())
 }
 
+
 #[cfg(windows)]
 fn attach_console() {
     use windows_sys::Win32::Storage::FileSystem::{
@@ -7843,8 +7844,15 @@ pub fn run() -> eframe::Result {
         a == "--cli" || a == "--mcp"
     ) {
         attach_console();
-    }
+    }  
     
+    if headless_args
+        .first()
+        .is_some_and(|a| a == "--help" || a == "-h")
+    {
+        println!("{}", crate::api::automation::CLI_HELP);
+        return Ok(());
+    }
     if headless_args
         .first()
         .is_some_and(|a| a == "--cli" || a == "--mcp")
