@@ -7799,15 +7799,52 @@ fn standalone_check(root: PathBuf) -> Result<(), String> {
     );
     Ok(())
 }
+
+#[cfg(windows)]
+fn attach_console() {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_TYPE_DISK,
+        FILE_TYPE_PIPE,
+        GetFileType,
+    };
+    use windows_sys::Win32::System::Console::{
+        AttachConsole,
+        AllocConsole,
+        ATTACH_PARENT_PROCESS,
+        GetStdHandle,
+        STD_ERROR_HANDLE,
+        STD_INPUT_HANDLE,
+        STD_OUTPUT_HANDLE,
+    };
+
+    unsafe {
+        // Headless clients (MCP stdio servers, piped CLI checks) redirect
+        // stdio; attaching or allocating a console would pop up a window
+        // that is never needed because all I/O flows through the
+        // redirected handles. Only interactive runs need a console.
+        for handle in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+            let kind = GetFileType(GetStdHandle(handle));
+            if kind == FILE_TYPE_PIPE || kind == FILE_TYPE_DISK {
+                return;
+            }
+        }
+        if AttachConsole(ATTACH_PARENT_PROCESS) == 0 {
+            AllocConsole();
+        }
+    }
+}
+
 pub fn run() -> eframe::Result {
     let headless_args: Vec<String> = std::env::args().skip(1).collect();
-    if headless_args
-        .first()
-        .is_some_and(|a| a == "--help" || a == "-h")
-    {
-        println!("{}", crate::api::automation::CLI_HELP);
-        return Ok(());
+    
+    #[cfg(windows)]
+    if headless_args.first().is_some_and(|a|
+        a == "--help" || a == "-h" ||
+        a == "--cli" || a == "--mcp"
+    ) {
+        attach_console();
     }
+    
     if headless_args
         .first()
         .is_some_and(|a| a == "--cli" || a == "--mcp")
